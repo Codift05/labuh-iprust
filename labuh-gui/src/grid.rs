@@ -378,10 +378,13 @@ pub fn show(
                             outcome.selection_changed = true;
                         }
                         let tile = &mut tiles[index];
+                        // Videos ask for a thumbnail too. They have no still
+                        // frame we could decode ourselves, but iOS keeps one
+                        // for every asset and that is what gets fetched.
                         if tile.texture.is_none()
                             && !tile.requested
                             && !tile.failed
-                            && tile.kind == Previewable::Image
+                            && matches!(tile.kind, Previewable::Image | Previewable::Video)
                         {
                             tile.requested = true;
                             outcome.want_thumbnails.push(index);
@@ -488,7 +491,7 @@ fn draw_tile(ui: &mut egui::Ui, rect: egui::Rect, tile: &mut Tile, busy: bool) -
                 egui::Color32::WHITE,
             );
         }
-        (None, Previewable::Video, _) => {
+        (None, Previewable::Video, true) => {
             centre_text(painter, image_rect, "VIDEO", visuals.weak_text_color());
         }
         (None, _, true) => {
@@ -497,6 +500,18 @@ fn draw_tile(ui: &mut egui::Ui, rect: egui::Rect, tile: &mut Tile, busy: bool) -
         (None, _, false) => {
             centre_text(painter, image_rect, "…", visuals.weak_text_color());
         }
+    }
+
+    // A video still needs to be recognisable as one once its picture loads,
+    // otherwise it looks exactly like a photograph.
+    if tile.kind == Previewable::Video {
+        painter.text(
+            image_rect.right_bottom() - egui::vec2(6.0, 6.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "▶",
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_white_alpha(210),
+        );
     }
 
     // The marker the brief asks for: what is already safe, and what is not.

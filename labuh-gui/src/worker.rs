@@ -64,6 +64,8 @@ pub enum Request {
     ListFiles,
     Thumbnail { key: String, path: String, file_name: String },
     Import { selection: HashSet<String>, heic: HeicMode },
+    /// Point the archive somewhere else and reread what is already in it.
+    SetArchive(std::path::PathBuf),
     Stop,
 }
 
@@ -179,6 +181,15 @@ fn run(
                     pending.pop_front();
                 }
             }
+            Some(Request::SetArchive(root)) => {
+                state.set_archive(root);
+                pending.clear();
+                if state.ensure_connected(&updates, &repaint) {
+                    // The manifest moved, so what counts as already-archived
+                    // moved with it.
+                    state.list(&updates, &repaint);
+                }
+            }
             Some(Request::Import { selection, heic }) => {
                 if state.ensure_connected(&updates, &repaint) {
                     // An import makes every queued thumbnail stale anyway.
@@ -223,6 +234,18 @@ impl DeviceState {
             connected: None,
             announced_disconnected: false,
         }
+    }
+
+    /// Switches archive. The device connection is kept; only the manifest and
+    /// the thumbnail cache follow the archive.
+    fn set_archive(&mut self, root: std::path::PathBuf) {
+        self.options.archive_root = root;
+        #[cfg(feature = "device")]
+        {
+            // Reopened lazily on the next connect check.
+            self.connected = None;
+        }
+        self.announced_disconnected = false;
     }
 
     fn forget(&mut self) {
@@ -367,25 +390,67 @@ impl DeviceState {
         }
         let scratch = scratch_dir.join(format!("{key}.part"));
 
-        let fetched = (|| -> labuh_core::Result<()> {
-            let file = std::fs::File::create(&scratch).map_err(|source| {
-                labuh_core::Error::WriteDestination { path: scratch.clone(), source }
+        let scratch_path = scratch.clone();
+        let fetch = |source: &mut labuh_core::device::AfcSource,
+                         remote: &str|
+         -> labuh_core::Result<()> {
+            let file = std::fs::File::create(&scratch_path).map_err(|e| {
+                labuh_core::Error::WriteDestination { path: scratch_path.clone(), source: e }
             })?;
             let mut writer = std::io::BufWriter::new(file);
-            connected.source.copy_to(path, &mut writer)?;
-            writer.flush().map_err(|source| labuh_core::Error::WriteDestination {
-                path: scratch.clone(),
-                source,
+            source.copy_to(remote, &mut writer)?;
+            writer.flush().map_err(|e| labuh_core::Error::WriteDestination {
+                path: scratch_path.clone(),
+                source: e,
             })
-        })();
+        };
 
-        let built =
-            fetched.and_then(|()| connected.cache.build_from_file(key, &scratch, file_name));
+        // iOS already made a thumbnail for every asset, videos included, and
+        // it is tens of kilobytes rather than the several megabytes of the
+        // original. Taking it is faster, far lighter on memory, and the only
+        // way a video gets a picture at all without a video decoder.
+        //
+        // The fetched file is named for its format, not for the asset: a
+        // thumbnail of IMG_0001.MOV is a JPEG.
+        let mut built = None;
+        if let Some(preview) = connected.source.preview_path(path) {
+            if fetch(&mut connected.source, &preview).is_ok() {
+                built = connected.cache.build_from_file(key, &scratch, "preview.jpg").ok();
+            }
+            // The phone does not always use the size we ask for first, so
+            // check what it actually wrote before giving up on the shortcut.
+            if built.is_none()
+                && let Some(other) = connected.source.any_preview_in(path)
+                && fetch(&mut connected.source, &other).is_ok()
+            {
+                built = connected.cache.build_from_file(key, &scratch, "preview.jpg").ok();
+            }
+        }
+
+        // Nothing on the device: fetch the original and decode it. For a
+        // video there is nothing to fall back to, and pulling a multi-
+        // gigabyte file only to find we cannot decode it would be the worst
+        // of both.
+        let is_video = labuh_core::thumbs::previewable(file_name)
+            == labuh_core::thumbs::Previewable::Video;
+        let built = match built {
+            Some(jpeg) => Ok(jpeg),
+            None if is_video => Err(labuh_core::Error::Decode {
+                path: path.to_string(),
+                reason: "the device holds no thumbnail for this video".to_string(),
+            }),
+            None => fetch(&mut connected.source, path)
+                .and_then(|()| connected.cache.build_from_file(key, &scratch, file_name)),
+        };
         let _ = std::fs::remove_file(&scratch);
 
         match built {
             Ok(jpeg) => send_thumbnail(key, &jpeg, updates, repaint),
-            Err(_) => {
+            Err(error) => {
+                // Logged rather than swallowed: a tile that stays blank is
+                // the kind of failure that is invisible until someone asks
+                // why they cannot see anything.
+                eprintln!("labuh: no thumbnail for {path}: {error}");
                 let _ = updates.send(Update::ThumbnailFailed { key: key.to_string() });
                 repaint.request_repaint();
             }

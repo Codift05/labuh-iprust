@@ -7,6 +7,7 @@
 //! that nothing slow is reachable from here.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
@@ -54,6 +55,9 @@ pub struct LabuhApp {
     hide_archived: bool,
     /// Which collection the grid is showing.
     collection: Collection,
+    /// Where imports go, and the folder browser for changing it.
+    archive: PathBuf,
+    picking_archive: Option<PathBuf>,
     /// The left-hand list, and the counts the toolbar reads.
     ///
     /// Cached rather than recomputed per frame: working it out means a pass
@@ -96,10 +100,13 @@ impl LabuhApp {
         measure_startup: bool,
         run_seconds: Option<f64>,
     ) -> Self {
+        let archive = options.archive_root.clone();
         Self {
             // Starting the worker here means the probe is already in flight
             // while the first frame draws. The window never waits for it.
             worker: Worker::start(ctx.clone(), options),
+            archive,
+            picking_archive: None,
             device: Device::Looking,
             tab: if std::env::var_os("LABUH_MEASURE_SCROLL").is_some() {
                 Tab::Photos
@@ -111,7 +118,14 @@ impl LabuhApp {
             grid: GridState::default(),
             revision: 0,
             hide_archived: false,
-            collection: Collection::Everything,
+            // Measurement only: lets a run start on a chosen collection so
+            // video thumbnails can be verified without a hand on the mouse.
+            collection: match std::env::var("LABUH_COLLECTION").as_deref() {
+                Ok("videos") => Collection::Videos,
+                Ok("screenshots") => Collection::Screenshots,
+                Ok("photos") => Collection::Photos,
+                _ => Collection::Everything,
+            },
             collection_entries: Vec::new(),
             by_key: HashMap::new(),
             heic: HeicMode::default(),
@@ -251,6 +265,7 @@ impl eframe::App for LabuhApp {
             .show(ui, |ui| self.sidebar(ui));
 
         egui::CentralPanel::default().show(ui, |ui| self.content(ui));
+        self.archive_picker(&ctx);
 
         self.measurement_hooks(&ctx);
     }
@@ -372,6 +387,8 @@ impl LabuhApp {
             self.worker.send(Request::Refresh);
         }
 
+        self.destination_row(ui);
+
         if self.tab == Tab::Photos && matches!(self.library, Library::Loaded) {
             self.collection_list(ui);
         }
@@ -386,6 +403,124 @@ impl LabuhApp {
                     .weak(),
             );
         }
+    }
+
+    /// Where imports land, and how much room is left there.
+    ///
+    /// Shown rather than hidden in a settings dialog because picking the
+    /// wrong disk is the easiest way to get this wrong: the default sits on
+    /// the root filesystem, which on a real machine had under two gigabytes
+    /// free while the library was thirty.
+    fn destination_row(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("DESTINATION").small().weak());
+        ui.add_space(4.0);
+
+        let shown = shorten_path(&self.archive);
+        ui.label(egui::RichText::new(shown).monospace().small())
+            .on_hover_text(self.archive.display().to_string());
+
+        match free_space(&self.archive) {
+            Some(free) => {
+                let text = format!("{} free", format_bytes(free));
+                // Thirty gigabytes is what a real library needed; anything
+                // under that is worth flagging before the import, not during.
+                if free < 30_000_000_000 {
+                    ui.label(
+                        egui::RichText::new(format!("{text} — may not be enough"))
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    );
+                } else {
+                    ui.label(egui::RichText::new(text).small().weak());
+                }
+            }
+            None => {
+                ui.label(egui::RichText::new("free space unknown").small().weak());
+            }
+        }
+
+        ui.add_space(4.0);
+        if ui.button("Change folder").clicked() {
+            self.picking_archive = Some(self.archive.clone());
+        }
+    }
+
+    /// A folder browser, built here rather than pulled in.
+    ///
+    /// A native dialog would mean a desktop portal or GTK as a dependency,
+    /// and the one thing this needs that a native dialog does not show is the
+    /// free space on each candidate.
+    fn archive_picker(&mut self, ctx: &egui::Context) {
+        let Some(mut here) = self.picking_archive.clone() else { return };
+        let mut open = true;
+        let mut chosen = None;
+
+        egui::Window::new("Choose where imports go")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(here.display().to_string()).monospace().small());
+                match free_space(&here) {
+                    Some(free) => ui.label(format!("{} free here", format_bytes(free))),
+                    None => ui.label("free space unknown"),
+                };
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("⬆ Up").clicked()
+                        && let Some(parent) = here.parent()
+                    {
+                        here = parent.to_path_buf();
+                    }
+                    if ui.button("Home").clicked()
+                        && let Some(home) = std::env::var_os("HOME")
+                    {
+                        here = PathBuf::from(home);
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for entry in subdirectories(&here) {
+                        let name = entry
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if ui.selectable_label(false, format!("📁 {name}")).clicked() {
+                            here = entry;
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Use this folder").clicked() {
+                        chosen = Some(here.join("Foto"));
+                    }
+                    ui.label(
+                        egui::RichText::new("imports go into a Foto folder here")
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+
+        if let Some(root) = chosen {
+            self.archive = root.clone();
+            self.worker.send(Request::SetArchive(root));
+            self.library = Library::Idle;
+            self.picking_archive = None;
+            return;
+        }
+        self.picking_archive = if open { Some(here) } else { None };
     }
 
     /// The left-hand list of collections.
@@ -690,6 +825,53 @@ impl EmptyState<'_> {
     }
 }
 
+/// Free bytes on the filesystem holding `path`, walking up to the nearest
+/// parent that exists: the archive folder itself may not be created yet.
+fn free_space(path: &std::path::Path) -> Option<u64> {
+    let mut probe = path;
+    loop {
+        if probe.exists() {
+            break;
+        }
+        probe = probe.parent()?;
+    }
+    // -P and --output are mutually exclusive, so take the portable format
+    // and read the fourth column. The same mistake once broke the M0 script.
+    let output = std::process::Command::new("df").arg("-Pk").arg(probe).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Directories inside `path`, hidden ones left out, sorted by name.
+fn subdirectories(path: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter(|p| {
+            !p.file_name()
+                .map(|n| n.to_string_lossy().starts_with('.'))
+                .unwrap_or(true)
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Keeps a long path readable in a narrow sidebar by dropping the middle.
+fn shorten_path(path: &std::path::Path) -> String {
+    let full = path.display().to_string();
+    if full.len() <= 30 {
+        return full;
+    }
+    let tail: String = full.chars().rev().take(27).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{tail}")
+}
+
 fn centered(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     ui.vertical_centered(|ui| {
         ui.add_space(60.0);
@@ -884,6 +1066,56 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn free_space_is_read_from_the_nearest_existing_parent() {
+        // The archive folder usually does not exist yet, so the figure has to
+        // come from whatever filesystem would hold it.
+        let scratch = scratch_dir();
+        let missing = scratch.join("not/created/yet/Foto");
+        assert!(free_space(&missing).is_some(), "should walk up to a real parent");
+        assert!(free_space(std::path::Path::new("/")).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn the_folder_browser_skips_hidden_directories() {
+        let scratch = scratch_dir();
+        std::fs::create_dir_all(scratch.join("Pictures")).expect("dir");
+        std::fs::create_dir_all(scratch.join(".cache")).expect("dir");
+        std::fs::write(scratch.join("afile.txt"), b"x").expect("file");
+
+        let names: Vec<String> = subdirectories(&scratch)
+            .into_iter()
+            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(names, ["Pictures"], "hidden dirs and plain files are not folders to pick");
+    }
+
+    #[test]
+    fn long_destinations_stay_readable_in_a_narrow_sidebar() {
+        let short = std::path::Path::new("/home/mip/Foto");
+        assert_eq!(shorten_path(short), "/home/mip/Foto");
+
+        let long = std::path::Path::new("/home/mip/Data/Project Startup/somewhere/deep/Foto");
+        let shown = shorten_path(long);
+        assert!(shown.len() <= 31, "{shown}");
+        assert!(shown.ends_with("Foto"), "the end is the part that identifies it: {shown}");
+    }
+
+    /// A scratch directory for the two filesystem tests above.
+    pub(super) fn scratch_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "labuh-gui-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("scratch");
+        p
     }
 
     #[test]
