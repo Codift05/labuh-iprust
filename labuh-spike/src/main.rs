@@ -437,6 +437,29 @@ async fn walk_dcim(provider: &UsbmuxdProvider) -> Result<DcimOutcome> {
         }
     }
 
+    // LABUH_LS=<path>: list any AFC directory, for exploring what the device
+    // actually exposes.
+    if let Ok(target) = std::env::var("LABUH_LS") {
+        println!("\nLS {target}");
+        match afc.list_dir(&target).await {
+            Ok(names) => {
+                for name in names.iter().filter(|n| *n != "." && *n != "..").take(40) {
+                    let path = if target.ends_with('/') {
+                        format!("{target}{name}")
+                    } else {
+                        format!("{target}/{name}")
+                    };
+                    match afc.get_file_info(&path).await {
+                        Ok(i) => println!("  {:<40} {:<10} {}", name, i.st_ifmt, bytes(i.size as u64)),
+                        Err(_) => println!("  {name:<40} unreadable"),
+                    }
+                }
+                println!("  ({} entries total)", names.len());
+            }
+            Err(e) => println!("  cannot list: {e}"),
+        }
+    }
+
     let started = std::time::Instant::now();
     let mut outcome = DcimOutcome { folders: folders.len(), files: 0, bytes: 0 };
     let mut shown = 0usize;
