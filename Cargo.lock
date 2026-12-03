@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "labuh-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "labuh-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "labuh-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "labuh-core",

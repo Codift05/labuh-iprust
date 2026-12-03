@@ -20,6 +20,7 @@ mencatat **jalannya pengerjaan**: keputusan, penyimpangan, dan temuan.
 | M3 | `labuh-gui/` | Jadi & terukur. Dashboard menampilkan data perangkat asli |
 | M4 | grid di `labuh-gui/` | Jadi & terukur dengan 6.217 tile nyata dari perangkat |
 | M5 | `packaging/`, `Makefile`, `README.md` | Jadi. RPM & PKGBUILD tervalidasi, tata letak pemasangan teruji |
+| 0.2.0 | koleksi + pengelompokan bulan | Di luar M0-M5, atas permintaan |
 
 ---
 
@@ -204,7 +205,41 @@ Rencana barisnya menyimpan offset kumulatif dan mencari baris terlihat dengan
 binary search. Terukur: **61,3 fps, nol frame terjatuh** pada 6.257 ubin, malah
 lebih stabil daripada grid rata sebelumnya.
 
-### 3.11 Klaim yang saya koreksi sendiri
+### 3.11 Penjelajahan per koleksi, dan kenapa album ditolak dengan angka
+
+Permintaan berikutnya: "masih di dalam folder folder album masing masing,
+biar ga ribet liat dari awal sampe abis." Jadi masalahnya bukan pengelompokan,
+melainkan **navigasi** — satu gulungan panjang tetap satu gulungan panjang
+walaupun ada judul bulan di dalamnya.
+
+Sebelum membangun, saya tarik `Photos.sqlite` 415 MB dari perangkat dan
+periksa skemanya langsung:
+
+```
+aset (non-trash)        7.208      foto 6.413 · video 795
+album buatan pengguna       7      hanya 6 yang ada isinya
+keanggotaan album       1.175      dari 7.208 aset
+```
+
+**Hanya ~16% pustaka ada di album.** Mengelompokkan per album akan
+meninggalkan ~6.000 berkas dalam satu tumpukan tanpa pembagian — persis
+masalah yang mau dihilangkan. Jadi album tidak dibangun, dan penolakannya
+berupa angka, bukan pendapat.
+
+Yang dibangun: daftar koleksi di kiri. Everything, Photos, Videos,
+Screenshots, lalu satu entri per bulan. Klik satu, hanya itu yang ditata.
+Koleksi kosong tidak ditawarkan. "Select all" terbatas pada koleksi yang
+sedang terbuka.
+
+Screenshots dipisah karena di iOS selalu PNG, dan di pustaka ini 1.608 dari
+6.257 ubin. Itu pengurangan kebisingan terbesar yang tersedia.
+
+Catatan untuk nanti: skema Photos.sqlite ternyata mudah — `ZASSET` punya
+`ZDIRECTORY` dan `ZFILENAME` yang memetakan langsung ke path AFC. Kalau 6
+album itu kelak ingin muncul sebagai entri tambahan, itu pekerjaan kecil,
+bukan riset.
+
+### 3.12 Klaim yang saya koreksi sendiri
 
 `zune-jpeg` mengekspos opsi `JpegScale` untuk dekode 1/8 ukuran. Saya sempat
 menulis kode dan komentar yang mengandalkannya. **Versi 0.5.15 menerima opsi itu
@@ -279,6 +314,7 @@ di `testutil.rs` supaya daftar dependensi persis sama dengan yang disetujui.
 | RAM idle, perangkat tersambung | < 80 MB | 146 MB RSS / **38 MB milik aplikasi** | lihat 3.5 |
 | RAM scroll, cache hangat | < 250 MB | 160 MB RSS / **50 MB milik aplikasi** | lolos |
 | Scroll grid berkelompok | 60 fps | **61,3 fps, nol frame terjatuh** | lolos |
+| Scroll dengan koleksi | 60 fps | **61,5 fps, frame terburuk 16,5 ms** | lolos |
 | RAM saat membangun thumbnail | < 250 MB | 281 MB RSS / **169–223 MB milik aplikasi** | lolos, tapi sempit |
 | Scroll grid, cache hangat | 60 fps | **59,4–60,8 fps, nol frame terjatuh** | lolos |
 | Dependensi sistem | hanya libheif | libheif (+ pustaka grafis) | lihat 3.5 |

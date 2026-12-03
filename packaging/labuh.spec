@@ -1,5 +1,5 @@
 Name:           labuh
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Import and archive iPhone photos over USB
 
@@ -109,6 +109,13 @@ cargo test --release --locked --workspace
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Thu Dec 03 2026 Labuh <labuh@localhost> - 0.2.0-1
+- Browse the library by collection: Everything, Photos, Videos, Screenshots
+  and one entry per month. Picking one lays out only that, instead of a
+  single scroll from the first photo to the last.
+- Grid grouped by month, with a heading and a select button per month.
+- Filter out everything already in the archive.
+
 * Wed Dec 02 2026 Labuh <labuh@localhost> - 0.1.0-1
 - First packaged release: incremental verified import, device dashboard,
   virtualised photo grid.

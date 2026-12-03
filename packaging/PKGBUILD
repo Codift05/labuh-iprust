@@ -4,7 +4,7 @@ pkgbase=labuh
 # additionally needs EGL, Wayland and X11 at runtime. A machine that only runs
 # scheduled imports should not have to install a graphics stack for it.
 pkgname=('labuh' 'labuh-gui')
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 arch=('x86_64' 'aarch64')
 url="https://github.com/yourname/labuh"
