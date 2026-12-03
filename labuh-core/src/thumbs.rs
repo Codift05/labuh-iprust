@@ -307,3 +307,225 @@ fn decode_png(path: &Path) -> Result<DecodedImage> {
 
     DecodedImage::new(info.width, info.height, rgb).map_err(|e| fail(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Scratch;
+
+    #[test]
+    fn decides_what_each_file_type_is_good_for() {
+        assert_eq!(previewable("IMG_0001.HEIC"), Previewable::Image);
+        assert_eq!(previewable("IMG_0001.heic"), Previewable::Image);
+        assert_eq!(previewable("IMG_0002.JPG"), Previewable::Image);
+        assert_eq!(previewable("Screenshot.PNG"), Previewable::Image);
+        assert_eq!(previewable("IMG_0001.MOV"), Previewable::Video);
+        assert_eq!(previewable("IMG_0001.MP4"), Previewable::Video);
+        // The real library has 3406 of these; none belongs in the grid.
+        assert_eq!(previewable("IMG_0002.AAE"), Previewable::NotMedia);
+        assert_eq!(previewable("noextension"), Previewable::NotMedia);
+    }
+
+    #[test]
+    fn the_cache_key_changes_only_when_the_file_does() {
+        let a = ThumbnailCache::key("DEVICE-A", "/DCIM/100APPLE/IMG_0001.JPG", 100, 7);
+        let same = ThumbnailCache::key("DEVICE-A", "/DCIM/100APPLE/IMG_0001.JPG", 100, 7);
+        assert_eq!(a, same, "the same file must reuse its thumbnail");
+
+        let edited = ThumbnailCache::key("DEVICE-A", "/DCIM/100APPLE/IMG_0001.JPG", 100, 8);
+        let resized = ThumbnailCache::key("DEVICE-A", "/DCIM/100APPLE/IMG_0001.JPG", 101, 7);
+        let other_device = ThumbnailCache::key("DEVICE-B", "/DCIM/100APPLE/IMG_0001.JPG", 100, 7);
+        assert_ne!(a, edited, "an edit must not show a stale thumbnail");
+        assert_ne!(a, resized);
+        assert_ne!(a, other_device);
+    }
+
+    #[test]
+    fn a_stored_thumbnail_survives_and_is_found_again() {
+        let scratch = Scratch::new("thumbs-store");
+        let cache = ThumbnailCache::new(scratch.join("cache"));
+        let key = ThumbnailCache::key("DEVICE-A", "/DCIM/100APPLE/IMG_0001.JPG", 1, 1);
+
+        assert!(!cache.contains(&key));
+        assert!(cache.load(&key).is_none());
+
+        cache.store(&key, b"pretend jpeg").expect("storing works");
+
+        assert!(cache.contains(&key), "a second launch must find it");
+        assert_eq!(cache.load(&key).as_deref(), Some(&b"pretend jpeg"[..]));
+    }
+
+    /// Writes a real PNG using the png crate, so the decoder is tested against
+    /// a genuine file rather than bytes we hoped were right.
+    fn write_png(path: &Path, width: u32, height: u32, color: png::ColorType) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("dir can be created");
+        }
+        let file = std::fs::File::create(path).expect("file can be created");
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("header can be written");
+
+        let per_pixel = match color {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            png::ColorType::Grayscale => 1,
+            _ => 3,
+        };
+        let mut data = Vec::with_capacity((width * height) as usize * per_pixel);
+        for _y in 0..height {
+            for x in 0..width {
+                let left = x < width / 2;
+                match per_pixel {
+                    1 => data.push(if left { 240 } else { 20 }),
+                    3 => data.extend_from_slice(if left { &[240, 0, 0] } else { &[0, 0, 240] }),
+                    _ => data.extend_from_slice(if left {
+                        &[240, 0, 0, 255]
+                    } else {
+                        &[0, 0, 240, 255]
+                    }),
+                }
+            }
+        }
+        writer.write_image_data(&data).expect("image data can be written");
+    }
+
+    #[test]
+    fn decodes_png_in_every_colour_type_a_screenshot_might_use() {
+        let scratch = Scratch::new("thumbs-png");
+        for (label, color) in [
+            ("rgb", png::ColorType::Rgb),
+            ("rgba", png::ColorType::Rgba),
+            ("gray", png::ColorType::Grayscale),
+        ] {
+            let path = scratch.join(&format!("{label}.png"));
+            write_png(&path, 40, 20, color);
+
+            let image = decode_png(&path).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!((image.width, image.height), (40, 20), "{label}");
+            assert_eq!(image.rgb.len(), 40 * 20 * 3, "{label}: must be packed RGB");
+
+            // Left half bright red (or light grey), right half blue (or
+            // dark). Compare the red channel: summing all three would score
+            // (240,0,0) and (0,0,240) identically and prove nothing.
+            let left_red = image.rgb[0];
+            let right_red = image.rgb[39 * 3];
+            assert!(
+                left_red > right_red,
+                "{label}: halves came out the wrong way round ({left_red} vs {right_red})"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_jpeg_to_packed_rgb_at_its_real_size() {
+        let scratch = Scratch::new("thumbs-jpeg");
+        let path = scratch.join("photo.jpg");
+        let image = DecodedImage::new(300, 200, vec![128; 300 * 200 * 3])
+            .expect("test image is well formed");
+        media::write_jpeg(&image, None, &path, 85).expect("encoding works");
+
+        let decoded = decode_jpeg_small(&path).expect("jpeg decodes");
+        assert_eq!((decoded.width, decoded.height), (300, 200));
+        assert_eq!(decoded.rgb.len(), 300 * 200 * 3, "must be packed RGB");
+    }
+
+    /// A tripwire, not a requirement.
+    ///
+    /// zune-jpeg accepts `JpegScale` but version 0.5.15 ignores it, so a
+    /// thumbnail costs a full decode. If a future version starts honouring
+    /// the option this test fails, which is the signal to use it and make the
+    /// grid cheaper.
+    #[test]
+    fn scaled_decoding_is_not_available_yet() {
+        use zune_jpeg::JpegDecoder;
+        use zune_jpeg::zune_core::colorspace::ColorSpace;
+        use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
+
+        let scratch = Scratch::new("thumbs-jpeg-scale");
+        let path = scratch.join("large.jpg");
+        let image = DecodedImage::new(2560, 1920, vec![64; 2560 * 1920 * 3])
+            .expect("test image is well formed");
+        media::write_jpeg(&image, None, &path, 85).expect("encoding works");
+
+        let bytes = std::fs::read(&path).expect("file exists");
+        let options = DecoderOptions::default()
+            .jpeg_set_out_colorspace(ColorSpace::RGB)
+            .jpeg_set_scale(JpegScale::Eighth);
+        let mut decoder =
+            JpegDecoder::new_with_options(std::io::Cursor::new(bytes.as_slice()), options);
+        let pixels = decoder.decode().expect("jpeg decodes");
+
+        assert_eq!(
+            pixels.len(),
+            2560 * 1920 * 3,
+            "zune-jpeg now honours JpegScale: use it in decode_jpeg_small and \
+             delete this test"
+        );
+    }
+
+    #[test]
+    fn building_a_thumbnail_caches_it_at_the_right_size() {
+        let scratch = Scratch::new("thumbs-build");
+        let source = scratch.join("photo.jpg");
+        let image = DecodedImage::new(1024, 768, vec![200; 1024 * 768 * 3])
+            .expect("test image is well formed");
+        media::write_jpeg(&image, None, &source, 85).expect("encoding works");
+
+        let cache = ThumbnailCache::new(scratch.join("cache"));
+        let key = ThumbnailCache::key("DEVICE-A", "/DCIM/100APPLE/photo.jpg", 1, 1);
+
+        let jpeg = cache
+            .build_from_file(&key, &source, "photo.jpg")
+            .expect("thumbnail is built");
+        assert!(!jpeg.is_empty());
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "a real JPEG came back");
+        assert!(cache.contains(&key), "and it was kept for next time");
+
+        // The whole point of the cache: the second launch reads, never rebuilds.
+        assert_eq!(cache.load(&key), Some(jpeg));
+    }
+
+    #[test]
+    fn a_video_is_refused_clearly_rather_than_decoded_badly() {
+        let scratch = Scratch::new("thumbs-video");
+        let path = scratch.file("clip.mov", b"not really a video");
+
+        let error =
+            decode_for_thumbnail(&path, "clip.mov").expect_err("videos have no still frame");
+        assert!(error.to_string().contains("video"), "{error}");
+        assert!(!error.next_step().is_empty());
+    }
+
+    /// The bug this parameter exists for.
+    ///
+    /// A file fetched from the device for previewing is written to a scratch
+    /// path ending in `.part`. Deciding the format from that path refuses
+    /// every file as "not an image", so the whole grid stays blank. Caught by
+    /// measuring, not by the earlier tests, because those happened to name
+    /// their scratch file `.jpg`.
+    #[test]
+    fn format_comes_from_the_device_name_not_the_scratch_path() {
+        let scratch = Scratch::new("thumbs-scratch-name");
+        let fetched = scratch.join("a1b2c3.part");
+        let image = DecodedImage::new(640, 480, vec![180; 640 * 480 * 3])
+            .expect("test image is well formed");
+        media::write_jpeg(&image, None, &fetched, 85).expect("encoding works");
+
+        decode_for_thumbnail(&fetched, "a1b2c3.part")
+            .expect_err("a .part name alone says nothing about the bytes");
+
+        let decoded = decode_for_thumbnail(&fetched, "IMG_1910.JPG")
+            .expect("the device name is what identifies the format");
+        assert_eq!((decoded.width, decoded.height), (640, 480));
+
+        let cache = ThumbnailCache::new(scratch.join("cache"));
+        let key = "deadbeef";
+        let jpeg = cache
+            .build_from_file(key, &fetched, "IMG_1910.JPG")
+            .expect("the thumbnail is built from a scratch file");
+        assert!(!jpeg.is_empty());
+        assert!(cache.contains(key));
+    }
+}
