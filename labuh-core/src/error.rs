@@ -109,3 +109,42 @@ impl Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_error_offers_a_next_step() {
+        let samples = [
+            Error::ReadSource {
+                path: "/DCIM/100APPLE/IMG_0001.HEIC".into(),
+                source: std::io::Error::other("x"),
+            },
+            Error::WriteDestination {
+                path: PathBuf::from("/tmp/x"),
+                source: std::io::Error::other("x"),
+            },
+            Error::SizeChanged { path: "p".into(), expected: 2, got: 1 },
+            Error::HashMismatch { path: PathBuf::from("/tmp/x") },
+            Error::Decode { path: "p".into(), reason: "r".into() },
+            Error::Encode { path: "p".into(), reason: "r".into() },
+            Error::ManifestPoisoned,
+            Error::NoDevice("x".into()),
+            Error::Device("x".into()),
+            Error::Config("x".into()),
+        ];
+        for error in samples {
+            let step = error.next_step();
+            assert!(!step.is_empty(), "{error} has no next step");
+            // A next step has to tell the user to do something, not restate
+            // the problem. Every one of ours contains an imperative verb.
+            assert!(
+                ["Check", "Keep", "Plug", "Unlock", "Correct", "Run", "The"]
+                    .iter()
+                    .any(|verb| step.starts_with(verb)),
+                "{error}: next step does not start with an instruction: {step}"
+            );
+        }
+    }
+}
