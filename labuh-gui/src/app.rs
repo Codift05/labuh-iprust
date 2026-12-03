@@ -516,6 +516,15 @@ impl LabuhApp {
             }
 
             ui.separator();
+            if ui
+                .checkbox(&mut self.hide_archived, "Hide what is already in the archive")
+                .changed()
+            {
+                // Hiding a month can empty it, so the plan must be rebuilt.
+                self.revision += 1;
+            }
+
+            ui.separator();
             ui.label(egui::RichText::new("HEIC").small().weak());
             ui.add_enabled_ui(!busy, |ui| {
                 egui::ComboBox::from_id_salt("heic-mode")
