@@ -1,0 +1,64 @@
+# Maintainer: Labuh <labuh@localhost>
+pkgbase=labuh
+# Split in two: the command line tool links only libheif, while the window
+# additionally needs EGL, Wayland and X11 at runtime. A machine that only runs
+# scheduled imports should not have to install a graphics stack for it.
+pkgname=('labuh' 'labuh-gui')
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url="https://github.com/yourname/labuh"
+license=('MIT')
+makedepends=('cargo' 'gcc' 'make' 'pkgconf' 'libheif' 'desktop-file-utils')
+
+source=("$pkgbase-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgbase-$pkgver"
+    # Fetch dependencies now so build() can run offline, which is what
+    # makepkg expects.
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    # The shared Makefile owns the build and install layout so this PKGBUILD
+    # and the RPM spec cannot drift apart.
+    make build CARGO_FLAGS="--release --frozen"
+}
+
+check() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --frozen --release --workspace
+    desktop-file-validate packaging/labuh.desktop
+}
+
+package_labuh() {
+    pkgdesc="Import and archive iPhone photos over USB, incrementally and verified"
+    # Verified with objdump: beyond glibc the only direct library dependency
+    # is libheif. usbmuxd is what makes the device visible at all.
+    depends=('libheif' 'usbmuxd')
+    optdepends=('libimobiledevice: idevicepair, for the first pairing'
+                'ifuse: mounting the device for the M0 rescue script'
+                'labuh-gui: the graphical interface')
+
+    cd "$pkgbase-$pkgver"
+    make install-cli DESTDIR="$pkgdir" PREFIX=/usr
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/labuh/LICENSE"
+}
+
+package_labuh-gui() {
+    pkgdesc="Graphical interface for Labuh"
+    # Loaded with dlopen at window creation, so no linker records them. Taken
+    # from /proc/<pid>/maps of a running window rather than guessed.
+    depends=("labuh=$pkgver-$pkgrel" 'libglvnd' 'wayland' 'libxkbcommon' 'libx11')
+
+    cd "$pkgbase-$pkgver"
+    make install-gui DESTDIR="$pkgdir" PREFIX=/usr
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/labuh-gui/LICENSE"
+}
