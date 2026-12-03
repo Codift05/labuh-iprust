@@ -12,8 +12,17 @@ Source1:        %{name}-vendor-%{version}.tar.gz
 
 ExclusiveArch:  %{rust_arches}
 
+# Fedora's own rust and cargo packages. Someone who installed Rust with rustup
+# has a perfectly good toolchain that rpm cannot see, and would otherwise be
+# told to install a second one. Turn these off with:
+#     rpmbuild -ba --without distro_rust packaging/labuh.spec
+# That is better than --nodeps, which would also stop rpm checking for libheif.
+%bcond_without distro_rust
+%if %{with distro_rust}
 BuildRequires:  cargo
 BuildRequires:  rust
+%endif
+
 BuildRequires:  gcc
 BuildRequires:  make
 # libheif is the only system library Labuh links against. Everything else is
