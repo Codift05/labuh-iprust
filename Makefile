@@ -94,6 +94,10 @@ rpm: dist
 	mkdir -p $(RPMTOP)/SOURCES $(RPMTOP)/SPECS
 	cp labuh-$(VERSION).tar.gz labuh-vendor-$(VERSION).tar.gz $(RPMTOP)/SOURCES/
 	cp packaging/labuh.spec $(RPMTOP)/SPECS/
-	rpmbuild -ba $(RPMFLAGS) $(RPMTOP)/SPECS/labuh.spec
+	# _topdir must be defined, not merely pointed at: without it rpmbuild
+	# puts BUILD and BUILDROOT under ~/rpmbuild whatever path the spec was
+	# read from. That is several gigabytes landing somewhere you did not
+	# choose, which is exactly how this filled a disk once.
+	rpmbuild --define "_topdir $(RPMTOP)" -ba $(RPMFLAGS) $(RPMTOP)/SPECS/labuh.spec
 	@echo
 	@ls -1 $(RPMTOP)/RPMS/*/labuh-*.rpm
