@@ -1,0 +1,25 @@
+[package]
+name = "labuh-spike"
+version = "0.1.0"
+edition = "2024"
+
+# M1 spike only. This crate answers one question — can the `idevice` crate read
+# DCIM over USB — and is thrown away once M2 starts.
+#
+# `rustcrypto` is chosen over the default `aws-lc` crypto backend so the build
+# stays pure Rust and needs no cmake or C toolchain. Only the four services the
+# spike actually touches are enabled.
+
+[dependencies]
+idevice = { version = "0.1.68", default-features = false, features = [
+    "usbmuxd",
+    "afc",
+    "diagnostics_relay",
+    "rustcrypto",
+] }
+plist = "1.10"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }
+anyhow = "1"
+
+[profile.release]
+strip = true
