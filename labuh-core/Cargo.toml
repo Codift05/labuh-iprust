@@ -23,6 +23,8 @@ rusqlite.workspace = true
 jpeg-encoder.workspace = true
 fast_image_resize.workspace = true
 nom-exif.workspace = true
+zune-jpeg.workspace = true
+png.workspace = true
 chrono.workspace = true
 
 libheif-rs = { workspace = true, optional = true }

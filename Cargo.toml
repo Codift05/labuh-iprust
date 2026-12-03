@@ -26,6 +26,12 @@ libheif-rs = "3.0"
 jpeg-encoder = "0.7"
 fast_image_resize = "6.2"
 nom-exif = "3.8"
+# M4 thumbnails. The library turned out to be mostly PNG and JPEG rather than
+# HEIC (3805 jpg, 1608 png, 57 heic), so the grid needs these two decoders or
+# most tiles would be blank. Both are pure Rust, decode-only and narrow, the
+# same shape as the lean set already approved.
+zune-jpeg = "0.5"
+png = "0.18"
 clap = { version = "4.6", features = ["derive"] }
 
 # GUI. The brief fixes this choice: egui/eframe, not Tauri, not iced, not GTK.
