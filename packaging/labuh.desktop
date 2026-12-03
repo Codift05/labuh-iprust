@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Labuh
+GenericName=iPhone Photo Import
+Comment=Import and archive iPhone photos and videos over USB
+Exec=labuh-gui
+Icon=labuh
+Terminal=false
+Categories=Graphics;Photography;
+Keywords=iPhone;iOS;photo;video;import;backup;archive;USB;HEIC;
+# Must match the app id the window sets, or the desktop will not connect the
+# running window to this entry and the icon will be missing on Wayland.
+StartupWMClass=labuh
+StartupNotify=true
