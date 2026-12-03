@@ -29,6 +29,12 @@ use crate::source::{EXCLUDED_DIRS, FileSource, SourceEntry};
 const LABEL: &str = "labuh";
 /// AFC's root is the media directory, so DCIM sits directly beneath it.
 const DCIM: &str = "/DCIM";
+/// iOS keeps a thumbnail per asset, mirroring the DCIM tree, under here. The
+/// leaf is a directory named after the asset holding one or more JPEGs.
+const THUMB_ROOT: &str = "/PhotoData/Thumbnails/V2";
+/// The size iOS writes for the grid-sized thumbnail. Checked first; if it is
+/// not there the directory is listed and whatever JPEG is present is used.
+const THUMB_PREFERRED: &str = "5005.JPG";
 /// Bytes requested per AFC read. Large enough to keep the cable busy, small
 /// enough that memory use is flat regardless of file size.
 const AFC_CHUNK: usize = 512 * 1024;
@@ -242,6 +248,21 @@ impl AfcSource {
         &self.udid
     }
 
+    /// The thumbnail iOS holds for this asset, whatever it called the file.
+    ///
+    /// Used when the preferred name is missing, which happens for assets the
+    /// phone rendered at a different size.
+    pub fn any_preview_in(&mut self, asset_path: &str) -> Option<String> {
+        let trimmed = asset_path.strip_prefix('/').unwrap_or(asset_path);
+        let dir = format!("{THUMB_ROOT}/{trimmed}");
+        let Self { runtime, client, .. } = self;
+        let names = runtime.block_on(client.list_dir(&dir)).ok()?;
+        let name = names
+            .into_iter()
+            .find(|n| n.to_ascii_uppercase().ends_with(".JPG"))?;
+        Some(format!("{dir}/{name}"))
+    }
+
     pub fn info(&self) -> Result<DeviceInfo> {
         read_info(self)
     }
@@ -298,6 +319,18 @@ impl FileSource for AfcSource {
             out.sort_by(|a, b| a.path.cmp(&b.path));
             Ok(out)
         })
+    }
+
+    /// Where iOS already keeps a thumbnail for this asset.
+    ///
+    /// `/DCIM/118APPLE/IMG_8999.MOV` becomes
+    /// `/PhotoData/Thumbnails/V2/DCIM/118APPLE/IMG_8999.MOV/5005.JPG`.
+    fn preview_path(&self, path: &str) -> Option<String> {
+        let trimmed = path.strip_prefix('/').unwrap_or(path);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(format!("{THUMB_ROOT}/{trimmed}/{THUMB_PREFERRED}"))
     }
 
     fn copy_to(&mut self, path: &str, sink: &mut dyn Write) -> Result<u64> {

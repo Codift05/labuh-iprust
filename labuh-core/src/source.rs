@@ -79,6 +79,17 @@ pub trait FileSource: Send {
     /// file handle properly instead of leaking one per file across an import
     /// of thousands.
     fn copy_to(&mut self, path: &str, sink: &mut dyn Write) -> Result<u64>;
+
+    /// A small preview the source already holds for this file, if any.
+    ///
+    /// iOS keeps a thumbnail for every asset, videos included, which is why
+    /// the grid can show a video at all: pulling a still frame out of an MOV
+    /// would mean a video decoder, and a 56 KB JPEG the phone already made is
+    /// both free and better. Sources with nothing to offer return None and
+    /// the caller falls back to fetching the original.
+    fn preview_path(&self, _path: &str) -> Option<String> {
+        None
+    }
 }
 
 /// PhotoData holds thumbnails and caches. Copying it can double the size of

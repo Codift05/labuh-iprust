@@ -764,13 +764,31 @@ fn capture_time(path: &Path, entry: &SourceEntry) -> (i64, DateSource) {
     (seconds, DateSource::FileModified)
 }
 
+/// The earliest date a photograph from a phone could plausibly carry.
+///
+/// QuickTime counts seconds from 1904, and a video with no creation date set
+/// reports exactly that. Taken at face value it files the video under
+/// `1904/1904-01/`, which is how a stray 1904 folder appeared in a real
+/// archive. Anything this old is a missing date, not an old photograph.
+const EARLIEST_PLAUSIBLE: i64 = 631_152_000; // 1990-01-01
+
+fn plausible(seconds: i64) -> Option<i64> {
+    // Also refuse the future: a clock set wrong forward would scatter photos
+    // into folders that sort above everything real.
+    let ceiling = now_secs() + 86_400 * 2;
+    (EARLIEST_PLAUSIBLE..ceiling).contains(&seconds).then_some(seconds)
+}
+
 fn exif_capture_time(path: &Path, entry: &SourceEntry) -> Option<i64> {
     use nom_exif::{ExifTag, TrackInfoTag};
 
     if entry.is_video() {
         let info = nom_exif::read_track(path).ok()?;
         let value = info.get(TrackInfoTag::CreateDate)?;
-        return value.as_datetime().map(|dt| dt.into_naive().and_utc().timestamp());
+        return value
+            .as_datetime()
+            .map(|dt| dt.into_naive().and_utc().timestamp())
+            .and_then(plausible);
     }
 
     let exif = nom_exif::read_exif(path).ok()?;
@@ -778,10 +796,13 @@ fn exif_capture_time(path: &Path, entry: &SourceEntry) -> Option<i64> {
         if let Some(value) = exif.get(tag)
             && let Some(dt) = value.as_datetime()
         {
-            return Some(match dt.aware() {
+            let seconds = match dt.aware() {
                 Some(aware) => aware.timestamp(),
                 None => dt.into_naive().and_utc().timestamp(),
-            });
+            };
+            if let Some(seconds) = plausible(seconds) {
+                return Some(seconds);
+            }
         }
     }
     None
@@ -964,6 +985,18 @@ mod tests {
         assert_eq!(HeicMode::default(), HeicMode::Both);
         let error = HeicMode::parse("webp").expect_err("invalid mode is refused");
         assert!(error.to_string().contains("original, jpeg or both"));
+    }
+
+    #[test]
+    fn an_implausible_date_is_refused_rather_than_filed_under_1904() {
+        // QuickTime's epoch. A video with no creation date reports this, and
+        // taking it at face value put a 1904 folder in a real archive.
+        assert_eq!(plausible(-2_082_844_800), None);
+        assert_eq!(plausible(0), None, "the Unix epoch is not a capture date either");
+        // A clock set years forward would sort above everything real.
+        assert_eq!(plausible(now_secs() + 86_400 * 400), None);
+        // And a date that could actually be a photograph survives.
+        assert_eq!(plausible(1_794_700_800), Some(1_794_700_800));
     }
 
     #[test]
