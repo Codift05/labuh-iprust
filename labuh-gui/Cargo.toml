@@ -1,0 +1,19 @@
+[package]
+name = "labuh-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-window egui front end for the Labuh import engine."
+
+[[bin]]
+name = "labuh-gui"
+path = "src/main.rs"
+
+[features]
+default = ["heic", "device"]
+heic = ["labuh-core/heic"]
+device = ["labuh-core/device"]
+
+[dependencies]
+labuh-core = { path = "../labuh-core", default-features = false }
+eframe.workspace = true

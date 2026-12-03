@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["labuh-core", "labuh-cli"]
+members = ["labuh-core", "labuh-cli", "labuh-gui"]
 # labuh-spike is the M1 gate experiment and is deliberately outside the
 # workspace: it is thrown away, and it must keep its own narrow dependency set.
 exclude = ["labuh-spike"]
@@ -27,6 +27,17 @@ jpeg-encoder = "0.7"
 fast_image_resize = "6.2"
 nom-exif = "3.8"
 clap = { version = "4.6", features = ["derive"] }
+
+# GUI. The brief fixes this choice: egui/eframe, not Tauri, not iced, not GTK.
+# `glow` replaces eframe's default `wgpu` renderer: wgpu pulls a much larger
+# dependency tree and starts slower, and the budget here is 25 MB and 300 ms.
+# accesskit, clipboard and links are off because M3 needs none of them.
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
 
 # Transitive anyway (idevice pulls chrono), pinned here so the date handling is
 # explicit rather than accidental.
