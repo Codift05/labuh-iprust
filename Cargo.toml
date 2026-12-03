@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["labuh-core", "labuh-cli"]
+# labuh-spike is the M1 gate experiment and is deliberately outside the
+# workspace: it is thrown away, and it must keep its own narrow dependency set.
+exclude = ["labuh-spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Named in the brief.
+thiserror = "2.0"
+anyhow = "1.0"
+blake3 = "1.8"
+rayon = "1.12"
+# `bundled` compiles SQLite from source. Linking the system libsqlite3 instead
+# would add a second runtime system dependency, and the brief allows exactly
+# one: libheif. This costs a C compiler at build time only.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+# Approved additions, M2.
+libheif-rs = "3.0"
+jpeg-encoder = "0.7"
+fast_image_resize = "6.2"
+nom-exif = "3.8"
+clap = { version = "4.6", features = ["derive"] }
+
+# Transitive anyway (idevice pulls chrono), pinned here so the date handling is
+# explicit rather than accidental.
+chrono = "0.4"
+idevice = { version = "0.1.68", default-features = false, features = [
+    "usbmuxd",
+    "afc",
+    "diagnostics_relay",
+    "rustcrypto",
+] }
+tokio = { version = "1.54", features = ["rt-multi-thread"] }
