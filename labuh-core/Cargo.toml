@@ -1,0 +1,34 @@
+[package]
+name = "labuh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Incremental, verified iPhone photo import engine. Runs headless."
+
+[features]
+default = ["heic", "device"]
+# HEIC decoding through libheif. Turning this off drops the only system
+# dependency, so the engine still builds and its tests still run on a machine
+# without libheif-devel. Everything except the decode step stays compiled.
+heic = ["dep:libheif-rs"]
+# Talking to a real iPhone. Off, the engine builds with fixture sources only,
+# which is what the test suite uses.
+device = ["dep:idevice", "dep:tokio"]
+
+[dependencies]
+thiserror.workspace = true
+blake3.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+jpeg-encoder.workspace = true
+fast_image_resize.workspace = true
+nom-exif.workspace = true
+chrono.workspace = true
+
+libheif-rs = { workspace = true, optional = true }
+idevice = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+# No dev-dependencies on purpose. The tests use a hand-rolled scratch directory
+# helper (src/testutil.rs) rather than pulling in tempfile, so the approved
+# dependency list stays exactly as approved.
