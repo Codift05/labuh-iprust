@@ -19,6 +19,7 @@ pub mod importer;
 pub mod manifest;
 pub mod media;
 pub mod source;
+pub mod thumbs;
 
 #[cfg(feature = "device")]
 pub mod device;
