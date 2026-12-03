@@ -312,6 +312,26 @@ async fn walk_dcim(provider: &UsbmuxdProvider) -> Result<DcimOutcome> {
         );
     }
 
+    // What else is at the AFC root? Albums are not in DCIM, so this answers
+    // whether the Photos library database is reachable at all.
+    if let Ok(root) = afc.list_dir("/").await {
+        println!("\nAFC ROOT:");
+        for name in root.iter().filter(|n| *n != "." && *n != "..") {
+            let path = format!("/{name}");
+            let kind = match afc.get_file_info(&path).await {
+                Ok(i) => format!("{} {}", i.st_ifmt, bytes(i.size as u64)),
+                Err(_) => "unreadable".to_string(),
+            };
+            println!("  {name:<22}{kind}");
+        }
+        for probe in ["/PhotoData/Photos.sqlite", "/PhotoData/Photos.sqlite-wal", "/PhotoData/AlbumsMetadata"] {
+            match afc.get_file_info(probe).await {
+                Ok(i) => println!("  PROBE OK   {probe}  {}", bytes(i.size as u64)),
+                Err(e) => println!("  PROBE FAIL {probe}  {e}"),
+            }
+        }
+    }
+
     let entries = afc.list_dir(DCIM).await.with_context(|| {
         format!(
             "could not list {DCIM}.\n\
