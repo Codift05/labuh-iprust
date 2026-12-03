@@ -176,3 +176,93 @@ impl FileSource for LocalDirSource {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Scratch;
+
+    fn entry(name: &str) -> SourceEntry {
+        SourceEntry {
+            path: format!("/DCIM/100APPLE/{name}"),
+            file_name: name.to_string(),
+            size: 1,
+            modified: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn classifies_apple_media_by_extension() {
+        assert!(entry("IMG_0001.HEIC").is_heic());
+        assert!(entry("IMG_0001.HEIC").is_image());
+        assert!(entry("IMG_0001.heic").is_heic());
+        assert!(entry("IMG_0002.JPG").is_image());
+        assert!(!entry("IMG_0002.JPG").is_heic());
+        assert!(entry("IMG_0001.MOV").is_video());
+        assert!(!entry("IMG_0001.MOV").is_image());
+        assert!(!entry("IMG_0002.AAE").is_image());
+        assert!(!entry("IMG_0002.AAE").is_video());
+    }
+
+    #[test]
+    fn live_photo_halves_share_a_stem() {
+        assert_eq!(entry("IMG_0001.HEIC").stem(), "IMG_0001");
+        assert_eq!(entry("IMG_0001.MOV").stem(), "IMG_0001");
+        assert_eq!(entry("noextension").stem(), "noextension");
+    }
+
+    #[test]
+    fn lists_recursively_and_skips_photodata() {
+        let scratch = Scratch::new("source-list");
+        scratch.file("DCIM/100APPLE/IMG_0001.HEIC", b"a");
+        scratch.file("DCIM/100APPLE/IMG_0001.MOV", b"bb");
+        scratch.file("DCIM/101APPLE/IMG_0002.JPG", b"ccc");
+        scratch.file("DCIM/PhotoData/junk.cache", b"dddd");
+        scratch.file("PhotoData/Thumbnails/big.cache", b"eeeee");
+
+        let mut source = LocalDirSource::new(scratch.path(), "fixture");
+        let listed = source.list().expect("listing a fixture directory works");
+
+        let names: Vec<&str> = listed.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(names, ["IMG_0001.HEIC", "IMG_0001.MOV", "IMG_0002.JPG"]);
+        assert!(listed.iter().all(|e| !e.path.contains("PhotoData")));
+        assert_eq!(listed[1].size, 2);
+    }
+
+    #[test]
+    fn streams_a_file_into_a_sink() {
+        let scratch = Scratch::new("source-copy");
+        scratch.file("DCIM/100APPLE/IMG_0001.HEIC", b"hello");
+
+        let mut source = LocalDirSource::new(scratch.path(), "fixture");
+        let listed = source.list().expect("listing works");
+
+        let mut sink = Vec::new();
+        let written = source
+            .copy_to(&listed[0].path, &mut sink)
+            .expect("copying works");
+        assert_eq!(written, 5);
+        assert_eq!(sink, b"hello");
+    }
+
+    #[test]
+    fn copying_a_missing_file_reports_where_it_failed() {
+        let scratch = Scratch::new("source-missing");
+        let mut source = LocalDirSource::new(scratch.path(), "fixture");
+        let mut sink = Vec::new();
+        let error = source
+            .copy_to("/does/not/exist/IMG_0001.HEIC", &mut sink)
+            .expect_err("a missing file is an error");
+        assert!(error.to_string().contains("IMG_0001.HEIC"));
+        assert!(!error.next_step().is_empty());
+    }
+
+    #[test]
+    fn excluded_dirs_are_matched_as_whole_path_segments() {
+        assert!(is_excluded("/DCIM/PhotoData/x.cache"));
+        assert!(is_excluded("/PhotoData/x.cache"));
+        // A folder that merely starts with the same letters is not a cache.
+        assert!(!is_excluded("/DCIM/PhotoDataOfMine/IMG_0001.HEIC"));
+        assert!(!is_excluded("/DCIM/100APPLE/IMG_0001.HEIC"));
+    }
+}
