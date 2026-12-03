@@ -359,6 +359,57 @@ async fn walk_dcim(provider: &UsbmuxdProvider) -> Result<DcimOutcome> {
         println!("  {folder}");
     }
 
+    // Does the AFC file date match the real capture date? That decides
+    // whether the grid can group by mtime for free, or must pay to read EXIF.
+    println!("\nEXIF VS MTIME (sampel):");
+    {
+        use idevice::afc::opcode::AfcFopenMode;
+        let mut checked = 0usize;
+        let mut same = 0usize;
+        let mut worst = 0i64;
+        for folder in folders.iter().take(4) {
+            let dir = format!("{DCIM}/{folder}");
+            let Ok(names) = afc.list_dir(&dir).await else { continue };
+            for name in names.into_iter().filter(|n| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".jpg") || l.ends_with(".heic") || l.ends_with(".jpeg")
+            }).take(6) {
+                let path = format!("{dir}/{name}");
+                let Ok(info) = afc.get_file_info(&path).await else { continue };
+                // EXIF lives near the start of the file; 128 KB is plenty.
+                let Ok(mut fd) = afc.open(&path, AfcFopenMode::RdOnly).await else { continue };
+                let head = fd.read_n(128 * 1024).await.unwrap_or_default();
+                let _ = fd.close().await;
+
+                let tmp = std::env::temp_dir().join("labuh-exif-probe.jpg");
+                if std::fs::write(&tmp, &head).is_err() { continue; }
+                let Ok(exif) = nom_exif::read_exif(&tmp) else { continue };
+                let Some(dt) = exif.get(nom_exif::ExifTag::DateTimeOriginal)
+                    .and_then(|v| v.as_datetime()) else { continue };
+
+                let exif_secs = dt.into_naive().and_utc().timestamp();
+                let mtime_secs = info.modified.and_utc().timestamp();
+                let diff = (exif_secs - mtime_secs).abs();
+                checked += 1;
+                if diff <= 86_400 { same += 1; }
+                if diff > worst { worst = diff; }
+                if checked <= 8 {
+                    println!("  {name:<20} exif {} | mtime {} | selisih {} hari",
+                        dt.into_naive().format("%Y-%m-%d"),
+                        info.modified.format("%Y-%m-%d"),
+                        diff / 86_400);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(std::env::temp_dir().join("labuh-exif-probe.jpg"));
+        if checked > 0 {
+            println!("  --> {same}/{checked} dalam 1 hari yang sama; selisih terbesar {} hari",
+                worst / 86_400);
+        } else {
+            println!("  (tidak ada berkas yang bisa dibaca EXIF-nya)");
+        }
+    }
+
     let started = std::time::Instant::now();
     let mut outcome = DcimOutcome { folders: folders.len(), files: 0, bytes: 0 };
     let mut shown = 0usize;

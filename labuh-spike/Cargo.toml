@@ -20,6 +20,8 @@ idevice = { version = "0.1.68", default-features = false, features = [
 plist = "1.10"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }
 anyhow = "1"
+nom-exif = "3.8"
+chrono = "0.4"
 
 [profile.release]
 strip = true
