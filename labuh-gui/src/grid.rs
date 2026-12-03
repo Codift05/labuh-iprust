@@ -1,0 +1,531 @@
+//! The photo grid, grouped by month.
+//!
+//! Three rules shape this file, and all three come from the brief or from
+//! measurement.
+//!
+//! **Only visible rows exist.** Nothing outside the viewport is laid out,
+//! requested or kept. A library of ten thousand tiles costs the same to draw
+//! as a library of thirty. Without this the window dies on the first scroll.
+//!
+//! **Textures are released when they scroll away.** A thumbnail held for every
+//! file would be gigabytes, so memory stays flat however far you scroll.
+//!
+//! **Rows have different heights.** A month header is not as tall as a row of
+//! tiles, so `ScrollArea::show_rows`, which assumes one height, cannot be
+//! used. Instead the row plan carries a cumulative offset per row and the
+//! visible range is found by binary search — the same idea `show_rows` uses
+//! internally, generalised to rows that differ.
+//!
+//! The month comes from the file's modification time, which AFC hands over
+//! during the listing for free. Reading real EXIF for every file would mean
+//! downloading the whole library first. Measured on a real device, the two
+//! agree: ten out of ten sampled files matched their EXIF capture date to the
+//! same day. The archive itself still files by EXIF, so a file whose two dates
+//! straddle a month boundary can appear under one month here and land in the
+//! neighbouring one on disk.
+
+use std::collections::{HashMap, HashSet};
+use std::time::UNIX_EPOCH;
+
+use eframe::egui;
+use labuh_core::source::SourceEntry;
+use labuh_core::thumbs::{Previewable, previewable};
+
+/// Side of one tile, in points.
+pub const TILE: f32 = 132.0;
+const GAP: f32 = 8.0;
+/// Room under the image for the filename.
+const CAPTION: f32 = 18.0;
+/// Height of a month heading, including its breathing room.
+const HEADER: f32 = 46.0;
+/// How many screens either side of the visible range keep their textures.
+const KEEP_SCREENS: f32 = 1.0;
+
+/// What the grid knows about one file.
+pub struct Tile {
+    pub entry: SourceEntry,
+    pub in_archive: bool,
+    pub selected: bool,
+    pub kind: Previewable,
+    pub key: String,
+    pub texture: Option<egui::TextureHandle>,
+    pub requested: bool,
+    pub failed: bool,
+    /// Seconds since the epoch, from the file's modification time.
+    pub taken_at: i64,
+}
+
+impl Tile {
+    pub fn new(entry: SourceEntry, in_archive: bool, key: String) -> Self {
+        let kind = previewable(&entry.file_name);
+        let taken_at = entry
+            .modified
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self {
+            entry,
+            in_archive,
+            selected: false,
+            kind,
+            key,
+            texture: None,
+            requested: false,
+            failed: false,
+            taken_at,
+        }
+    }
+}
+
+/// One month's worth of tiles.
+pub struct Group {
+    pub label: String,
+    /// Indices into the full tile list, newest first.
+    pub members: Vec<usize>,
+}
+
+/// A laid-out row: either a month heading or a line of tiles.
+enum Row {
+    Header(usize),
+    Tiles { group: usize, from: usize, len: usize },
+}
+
+/// The layout, kept between frames so it is not rebuilt sixty times a second.
+#[derive(Default)]
+pub struct GridState {
+    groups: Vec<Group>,
+    rows: Vec<Row>,
+    /// `offsets[i]` is the top of row `i`; one longer than `rows`.
+    offsets: Vec<f32>,
+    /// What the plan was built for, so it is rebuilt only when it must be.
+    built_for: Option<(usize, bool, usize, u64)>,
+}
+
+#[derive(Default)]
+pub struct GridOutcome {
+    /// Tiles whose thumbnails should be fetched.
+    pub want_thumbnails: Vec<usize>,
+    pub selection_changed: bool,
+    pub content_height: f32,
+}
+
+/// Groups tiles by month and works out where every row sits.
+fn rebuild(state: &mut GridState, tiles: &[Tile], columns: usize, hide_archived: bool) {
+    let mut by_month: HashMap<(i32, u32), Vec<usize>> = HashMap::new();
+    for (index, tile) in tiles.iter().enumerate() {
+        if hide_archived && tile.in_archive {
+            continue;
+        }
+        let (year, month, _) = civil_from_unix(tile.taken_at);
+        by_month.entry((year, month)).or_default().push(index);
+    }
+
+    let mut keys: Vec<(i32, u32)> = by_month.keys().copied().collect();
+    // Newest month first, the way a photo library is read.
+    keys.sort_by(|a, b| b.cmp(a));
+
+    state.groups = keys
+        .into_iter()
+        .map(|(year, month)| {
+            let mut members = by_month.remove(&(year, month)).unwrap_or_default();
+            members.sort_by(|a, b| tiles[*b].taken_at.cmp(&tiles[*a].taken_at));
+            Group { label: format!("{} {year}", month_name(month)), members }
+        })
+        .collect();
+
+    state.rows.clear();
+    state.offsets.clear();
+    let row_height = TILE + CAPTION + GAP;
+    let mut y = 0.0;
+
+    for (group_index, group) in state.groups.iter().enumerate() {
+        state.rows.push(Row::Header(group_index));
+        state.offsets.push(y);
+        y += HEADER;
+
+        let mut from = 0;
+        while from < group.members.len() {
+            let len = columns.min(group.members.len() - from);
+            state.rows.push(Row::Tiles { group: group_index, from, len });
+            state.offsets.push(y);
+            y += row_height;
+            from += len;
+        }
+    }
+    // One past the end, so the last row's extent is known.
+    state.offsets.push(y);
+}
+
+/// Draws the visible part of the grid and says what it needs loaded.
+///
+/// The grid never touches the device and never decodes anything.
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut GridState,
+    tiles: &mut [Tile],
+    busy: bool,
+    hide_archived: bool,
+    revision: u64,
+    forced_offset: Option<f32>,
+) -> GridOutcome {
+    let mut outcome = GridOutcome::default();
+
+    let available = ui.available_width();
+    let columns = (((available + GAP) / (TILE + GAP)).floor() as usize).max(1);
+
+    let signature = (columns, hide_archived, tiles.len(), revision);
+    if state.built_for != Some(signature) {
+        rebuild(state, tiles, columns, hide_archived);
+        state.built_for = Some(signature);
+    }
+
+    if state.rows.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            ui.label(if hide_archived {
+                "Everything here is already in the archive."
+            } else {
+                "Nothing to show yet."
+            });
+        });
+        return outcome;
+    }
+
+    let total_height = state.offsets.last().copied().unwrap_or(0.0);
+    outcome.content_height = total_height;
+
+    let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    if let Some(offset) = forced_offset {
+        area = area.vertical_scroll_offset(offset);
+    }
+
+    let mut keep: HashSet<usize> = HashSet::new();
+
+    area.show_viewport(ui, |ui, viewport| {
+        ui.set_height(total_height);
+
+        // Binary search rather than division: rows are not all the same
+        // height, which is the whole reason show_rows cannot be used here.
+        let first = state
+            .offsets
+            .partition_point(|&y| y <= viewport.min.y)
+            .saturating_sub(1);
+        let last = state
+            .offsets
+            .partition_point(|&y| y < viewport.max.y)
+            .min(state.rows.len());
+
+        // Rows worth holding textures for: the visible ones plus a screen
+        // either side, so a small scroll never refetches.
+        let slack = viewport.height() * KEEP_SCREENS;
+        let keep_from = state
+            .offsets
+            .partition_point(|&y| y <= viewport.min.y - slack)
+            .saturating_sub(1);
+        let keep_to = state
+            .offsets
+            .partition_point(|&y| y < viewport.max.y + slack)
+            .min(state.rows.len());
+        for row in keep_from..keep_to {
+            if let Row::Tiles { group, from, len } = state.rows[row] {
+                for member in &state.groups[group].members[from..from + len] {
+                    keep.insert(*member);
+                }
+            }
+        }
+
+        let top = ui.max_rect().top();
+        let left = ui.max_rect().left();
+
+        for row in first..last {
+            let y = top + state.offsets[row];
+            match state.rows[row] {
+                Row::Header(group) => {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left, y),
+                        egui::vec2(ui.max_rect().width(), HEADER),
+                    );
+                    if draw_header(ui, rect, &state.groups[group], tiles, busy) {
+                        outcome.selection_changed = true;
+                    }
+                }
+                Row::Tiles { group, from, len } => {
+                    let members = &state.groups[group].members[from..from + len];
+                    for (column, &index) in members.iter().enumerate() {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(left + column as f32 * (TILE + GAP), y),
+                            egui::vec2(TILE, TILE + CAPTION),
+                        );
+                        if draw_tile(ui, rect, &mut tiles[index], busy) {
+                            outcome.selection_changed = true;
+                        }
+                        let tile = &mut tiles[index];
+                        if tile.texture.is_none()
+                            && !tile.requested
+                            && !tile.failed
+                            && tile.kind == Previewable::Image
+                        {
+                            tile.requested = true;
+                            outcome.want_thumbnails.push(index);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Everything outside the keep window gives its texture back. Dropping the
+    // handle is what frees it; egui reclaims the GPU side.
+    for (index, tile) in tiles.iter_mut().enumerate() {
+        if !keep.contains(&index) && tile.texture.is_some() {
+            tile.texture = None;
+            tile.requested = false;
+        }
+    }
+
+    outcome
+}
+
+/// A month heading with a button that selects everything under it.
+fn draw_header(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    group: &Group,
+    tiles: &mut [Tile],
+    busy: bool,
+) -> bool {
+    let importable = group
+        .members
+        .iter()
+        .filter(|i| !tiles[**i].in_archive)
+        .count();
+
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left(), rect.top() + 14.0),
+        egui::Align2::LEFT_TOP,
+        &group.label,
+        egui::FontId::proportional(15.0),
+        ui.visuals().strong_text_color(),
+    );
+    painter.text(
+        egui::pos2(rect.left(), rect.top() + 32.0),
+        egui::Align2::LEFT_TOP,
+        format!("{} items · {importable} not yet in the archive", group.members.len()),
+        egui::FontId::proportional(10.0),
+        ui.visuals().weak_text_color(),
+    );
+
+    if importable == 0 || busy {
+        return false;
+    }
+
+    // Placed from the right so it never collides with a long month name.
+    let button_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 136.0, rect.top() + 10.0),
+        egui::vec2(128.0, 24.0),
+    );
+    let all_selected = group
+        .members
+        .iter()
+        .all(|i| tiles[*i].in_archive || tiles[*i].selected);
+    let label = if all_selected { "Clear this month" } else { "Select this month" };
+
+    let response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(button_rect), |ui| {
+            ui.add_sized(button_rect.size(), egui::Button::new(label).small())
+        })
+        .inner;
+
+    if response.clicked() {
+        for index in &group.members {
+            let tile = &mut tiles[*index];
+            tile.selected = !all_selected && !tile.in_archive;
+        }
+        return true;
+    }
+    false
+}
+
+/// Draws one tile. Returns true when the selection changed.
+fn draw_tile(ui: &mut egui::Ui, rect: egui::Rect, tile: &mut Tile, busy: bool) -> bool {
+    let response = ui.allocate_rect(rect, egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+
+    let image_rect = egui::Rect::from_min_size(rect.min, egui::vec2(TILE, TILE));
+    let visuals = ui.visuals().clone();
+    let painter = ui.painter();
+
+    // A deliberate placeholder rather than a hole in the layout.
+    painter.rect_filled(image_rect, 4.0, visuals.extreme_bg_color);
+
+    match (&tile.texture, tile.kind, tile.failed) {
+        (Some(texture), _, _) => {
+            painter.image(
+                texture.id(),
+                fit(texture.resolution_vec2(), image_rect),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        (None, Previewable::Video, _) => {
+            centre_text(painter, image_rect, "VIDEO", visuals.weak_text_color());
+        }
+        (None, _, true) => {
+            centre_text(painter, image_rect, "no preview", visuals.weak_text_color());
+        }
+        (None, _, false) => {
+            centre_text(painter, image_rect, "…", visuals.weak_text_color());
+        }
+    }
+
+    // The marker the brief asks for: what is already safe, and what is not.
+    let badge = if tile.in_archive { "IN ARCHIVE" } else { "NEW" };
+    let badge_color = if tile.in_archive {
+        visuals.weak_text_color()
+    } else {
+        visuals.strong_text_color()
+    };
+    let badge_pos = image_rect.left_top() + egui::vec2(6.0, 6.0);
+    let galley =
+        painter.layout_no_wrap(badge.to_string(), egui::FontId::proportional(9.0), badge_color);
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            badge_pos - egui::vec2(3.0, 2.0),
+            galley.size() + egui::vec2(6.0, 4.0),
+        ),
+        3.0,
+        visuals.panel_fill.gamma_multiply(0.85),
+    );
+    painter.galley(badge_pos, galley, badge_color);
+
+    if tile.selected {
+        painter.rect_stroke(
+            image_rect,
+            4.0,
+            egui::Stroke::new(2.0, visuals.selection.bg_fill),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.hovered() && !tile.in_archive && !busy {
+        painter.rect_stroke(
+            image_rect,
+            4.0,
+            egui::Stroke::new(1.0, visuals.widgets.hovered.bg_stroke.color),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    painter.text(
+        egui::pos2(rect.left(), image_rect.bottom() + 2.0),
+        egui::Align2::LEFT_TOP,
+        shorten(&tile.entry.file_name),
+        egui::FontId::proportional(10.0),
+        visuals.weak_text_color(),
+    );
+
+    // Files already in the archive cannot be selected: importing them again
+    // would do nothing.
+    if response.clicked() && !tile.in_archive && !busy {
+        tile.selected = !tile.selected;
+        return true;
+    }
+    false
+}
+
+fn centre_text(painter: &egui::Painter, rect: egui::Rect, text: &str, color: egui::Color32) {
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(11.0),
+        color,
+    );
+}
+
+/// Fits an image inside the tile without distorting it.
+fn fit(image: egui::Vec2, into: egui::Rect) -> egui::Rect {
+    if image.x <= 0.0 || image.y <= 0.0 {
+        return into;
+    }
+    let scale = (into.width() / image.x).min(into.height() / image.y);
+    egui::Rect::from_center_size(into.center(), image * scale)
+}
+
+fn shorten(name: &str) -> String {
+    const MAX: usize = 18;
+    if name.chars().count() <= MAX {
+        return name.to_string();
+    }
+    let head: String = name.chars().take(MAX - 4).collect();
+    let tail: String = name.chars().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{head}…{tail}")
+}
+
+fn month_name(month: u32) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    NAMES[(month.clamp(1, 12) - 1) as usize]
+}
+
+/// Year, month and day from a Unix timestamp, in UTC.
+///
+/// Hand-rolled rather than pulled from a date library, because the grid needs
+/// nothing else from one and this is the whole of it. Howard Hinnant's
+/// `civil_from_days`, which is exact for every date this will ever see.
+fn civil_from_unix(seconds: i64) -> (i32, u32, u32) {
+    let days = seconds.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m as u32, d as u32)
+}
+
+/// How many tiles are selected, and how many bytes that is.
+pub fn selection_summary(tiles: &[Tile]) -> (usize, u64) {
+    tiles
+        .iter()
+        .filter(|t| t.selected)
+        .fold((0, 0), |(n, bytes), t| (n + 1, bytes + t.entry.size))
+}
+
+pub fn selected_paths(tiles: &[Tile]) -> HashSet<String> {
+    tiles.iter().filter(|t| t.selected).map(|t| t.entry.path.clone()).collect()
+}
+
+pub fn set_all_selected(tiles: &mut [Tile], selected: bool) {
+    for tile in tiles.iter_mut() {
+        // Never select something already safely in the archive.
+        tile.selected = selected && !tile.in_archive;
+    }
+}
+
+/// Turns thumbnail pixels into a texture. Called on the UI thread, but it only
+/// uploads already-decoded pixels: no image is decoded here.
+pub fn make_texture(
+    ctx: &egui::Context,
+    name: &str,
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+) -> Option<egui::TextureHandle> {
+    if width == 0 || height == 0 || rgb.len() < width * height * 3 {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgb([width, height], &rgb[..width * height * 3]);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+}
+
+pub fn index_by_key(tiles: &[Tile]) -> HashMap<String, usize> {
+    tiles.iter().enumerate().map(|(i, t)| (t.key.clone(), i)).collect()
+}
