@@ -353,3 +353,52 @@ fn naive_to_system_time(value: chrono::NaiveDateTime) -> std::time::SystemTime {
         std::time::UNIX_EPOCH
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_health_is_a_ratio_of_the_two_capacities() {
+        let info = DeviceInfo {
+            design_capacity: Some(3_200),
+            full_charge_capacity: Some(2_880),
+            ..Default::default()
+        };
+        let health = info.estimated_battery_health().expect("both values present");
+        assert!((health - 90.0).abs() < 0.001, "got {health}");
+    }
+
+    #[test]
+    fn battery_health_is_absent_rather_than_wrong() {
+        // Missing either value, or a nonsense design capacity, must not
+        // produce a confident-looking number.
+        let missing = DeviceInfo { design_capacity: Some(3_200), ..Default::default() };
+        assert!(missing.estimated_battery_health().is_none());
+
+        let zero = DeviceInfo {
+            design_capacity: Some(0),
+            full_charge_capacity: Some(2_880),
+            ..Default::default()
+        };
+        assert!(zero.estimated_battery_health().is_none());
+    }
+
+    #[test]
+    fn converts_afc_timestamps_without_panicking_on_the_epoch() {
+        let epoch = chrono::DateTime::from_timestamp(0, 0)
+            .expect("epoch is a valid timestamp")
+            .naive_utc();
+        assert_eq!(naive_to_system_time(epoch), std::time::UNIX_EPOCH);
+
+        let later = chrono::DateTime::from_timestamp(1_763_200_000, 0)
+            .expect("timestamp is valid")
+            .naive_utc();
+        let converted = naive_to_system_time(later);
+        let seconds = converted
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs();
+        assert_eq!(seconds, 1_763_200_000);
+    }
+}
