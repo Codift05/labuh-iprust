@@ -15,7 +15,7 @@ use labuh_core::importer::{HeicMode, ImportOptions, ImportReport, Progress};
 use labuh_core::source::SourceEntry;
 use labuh_core::thumbs::ThumbnailCache;
 
-use crate::grid::{self, GridState, Tile};
+use crate::grid::{self, Collection, CollectionEntry, GridState, Tile};
 use crate::worker::{DeviceInfo, Request, Update, Worker};
 
 /// What the window currently knows about the device. Updated only from worker
@@ -52,6 +52,14 @@ pub struct LabuhApp {
     revision: u64,
     /// Show only what is not yet in the archive.
     hide_archived: bool,
+    /// Which collection the grid is showing.
+    collection: Collection,
+    /// The left-hand list, and the counts the toolbar reads.
+    ///
+    /// Cached rather than recomputed per frame: working it out means a pass
+    /// over every tile for every entry, which on a real library is a hundred
+    /// thousand checks a frame and cost ten frames a second.
+    collection_entries: Vec<CollectionEntry>,
     by_key: HashMap<String, usize>,
     heic: HeicMode,
     /// Set while an import is running; the UI stays live throughout.
@@ -103,6 +111,8 @@ impl LabuhApp {
             grid: GridState::default(),
             revision: 0,
             hide_archived: false,
+            collection: Collection::Everything,
+            collection_entries: Vec::new(),
             by_key: HashMap::new(),
             heic: HeicMode::default(),
             importing: None,
@@ -209,6 +219,7 @@ impl LabuhApp {
             .collect();
 
         self.by_key = grid::index_by_key(&self.tiles);
+        self.collection_entries = grid::collections(&self.tiles);
         // A new listing invalidates the row plan outright.
         self.grid = GridState::default();
         self.revision += 1;
@@ -361,6 +372,10 @@ impl LabuhApp {
             self.worker.send(Request::Refresh);
         }
 
+        if self.tab == Tab::Photos && matches!(self.library, Library::Loaded) {
+            self.collection_list(ui);
+        }
+
         if self.show_fps && !self.frame_times.is_empty() {
             ui.add_space(12.0);
             let recent: f32 =
@@ -370,6 +385,50 @@ impl LabuhApp {
                     .small()
                     .weak(),
             );
+        }
+    }
+
+    /// The left-hand list of collections.
+    ///
+    /// This is what makes the library browsable: pick one and only that is
+    /// laid out, instead of scrolling from the first photo to the last.
+    fn collection_list(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("COLLECTIONS").small().weak());
+        ui.add_space(4.0);
+
+        let mut chosen = None;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut months_started = false;
+                for entry in &self.collection_entries {
+                    // A rule between the fixed entries and the months.
+                    if !months_started && matches!(entry.collection, Collection::Month(_, _)) {
+                        months_started = true;
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+
+                    let selected = self.collection == entry.collection;
+                    let count = if self.hide_archived { entry.fresh } else { entry.total };
+                    let text = format!("{}  ({count})", entry.label);
+                    if ui.selectable_label(selected, text).clicked() {
+                        chosen = Some(entry.collection);
+                    }
+                }
+            });
+
+        if let Some(collection) = chosen
+            && collection != self.collection
+        {
+            self.collection = collection;
+            // A different collection is a different row plan.
+            self.revision += 1;
         }
     }
 
@@ -476,6 +535,7 @@ impl LabuhApp {
             &mut self.tiles,
             busy,
             self.hide_archived,
+            self.collection,
             self.revision,
             forced,
         );
@@ -492,13 +552,19 @@ impl LabuhApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, busy: bool) {
         let (selected, bytes) = grid::selection_summary(&self.tiles);
-        let new_count = self.tiles.iter().filter(|t| !t.in_archive).count();
+        // Read from the cached list rather than counting again: the numbers
+        // are the same ones the sidebar already worked out.
+        let here = self
+            .collection_entries
+            .iter()
+            .find(|e| e.collection == self.collection);
+        let (shown, new_count) = here.map_or((0, 0), |e| (e.total, e.fresh));
+        let label = grid::collection_label(self.collection);
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
-                    "{} items  ·  {new_count} not yet in the archive",
-                    self.tiles.len()
+                    "{label}  ·  {shown} items  ·  {new_count} not yet in the archive"
                 ))
                 .small()
                 .weak(),
@@ -509,10 +575,10 @@ impl LabuhApp {
 
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!busy, egui::Button::new("Select all new")).clicked() {
-                grid::set_all_selected(&mut self.tiles, true);
+                grid::set_all_selected(&mut self.tiles, true, self.collection);
             }
             if ui.add_enabled(!busy && selected > 0, egui::Button::new("Clear")).clicked() {
-                grid::set_all_selected(&mut self.tiles, false);
+                grid::set_all_selected(&mut self.tiles, false, self.collection);
             }
 
             ui.separator();

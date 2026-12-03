@@ -77,6 +77,110 @@ impl Tile {
     }
 }
 
+/// What the left-hand list can show.
+///
+/// Browsing is by collection, not by one endless scroll: pick a collection and
+/// only that is laid out. The month groupings are still there inside a
+/// collection, so a long month is readable, but nobody has to scroll past a
+/// year of screenshots to reach a holiday.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collection {
+    Everything,
+    /// Still images only. 6413 of them on a real device.
+    Photos,
+    /// Videos only. They are far larger per file, so importing them separately
+    /// is a real thing to want.
+    Videos,
+    /// Screenshots, which on iOS are always PNG. A quarter of a real library,
+    /// and almost never what someone is looking for.
+    Screenshots,
+    Month(i32, u32),
+}
+
+impl Collection {
+    fn accepts(self, tile: &Tile) -> bool {
+        let ext = tile.entry.extension_lower();
+        match self {
+            Collection::Everything => true,
+            Collection::Photos => tile.entry.is_image() && ext != "png",
+            Collection::Videos => tile.entry.is_video(),
+            Collection::Screenshots => ext == "png",
+            Collection::Month(year, month) => {
+                let (y, m, _) = civil_from_unix(tile.taken_at);
+                (y, m) == (year, month)
+            }
+        }
+    }
+
+    /// Month headings only help when a collection spans more than one.
+    fn wants_headings(self) -> bool {
+        !matches!(self, Collection::Month(_, _))
+    }
+}
+
+/// One entry in the left-hand list.
+pub struct CollectionEntry {
+    pub collection: Collection,
+    pub label: String,
+    pub total: usize,
+    /// How many are not yet in the archive.
+    pub fresh: usize,
+}
+
+/// Builds the left-hand list from whatever is on the device.
+///
+/// Months come last and newest first, so the fixed entries stay put while the
+/// months below them change with the library.
+pub fn collections(tiles: &[Tile]) -> Vec<CollectionEntry> {
+    let mut out = Vec::new();
+    let mut add = |collection: Collection, label: String| {
+        let mut total = 0;
+        let mut fresh = 0;
+        for tile in tiles {
+            if collection.accepts(tile) {
+                total += 1;
+                if !tile.in_archive {
+                    fresh += 1;
+                }
+            }
+        }
+        if total > 0 {
+            out.push(CollectionEntry { collection, label, total, fresh });
+        }
+    };
+
+    add(Collection::Everything, "Everything".to_string());
+    add(Collection::Photos, "Photos".to_string());
+    add(Collection::Videos, "Videos".to_string());
+    add(Collection::Screenshots, "Screenshots".to_string());
+
+    let mut months: Vec<(i32, u32)> = tiles
+        .iter()
+        .map(|t| {
+            let (y, m, _) = civil_from_unix(t.taken_at);
+            (y, m)
+        })
+        .collect();
+    months.sort_unstable();
+    months.dedup();
+    months.reverse();
+    for (year, month) in months {
+        add(Collection::Month(year, month), format!("{} {year}", month_name(month)));
+    }
+    out
+}
+
+/// A collection's name, for the toolbar.
+pub fn collection_label(collection: Collection) -> String {
+    match collection {
+        Collection::Everything => "Everything".to_string(),
+        Collection::Photos => "Photos".to_string(),
+        Collection::Videos => "Videos".to_string(),
+        Collection::Screenshots => "Screenshots".to_string(),
+        Collection::Month(year, month) => format!("{} {year}", month_name(month)),
+    }
+}
+
 /// One month's worth of tiles.
 pub struct Group {
     pub label: String,
@@ -110,10 +214,19 @@ pub struct GridOutcome {
 }
 
 /// Groups tiles by month and works out where every row sits.
-fn rebuild(state: &mut GridState, tiles: &[Tile], columns: usize, hide_archived: bool) {
+fn rebuild(
+    state: &mut GridState,
+    tiles: &[Tile],
+    columns: usize,
+    hide_archived: bool,
+    collection: Collection,
+) {
     let mut by_month: HashMap<(i32, u32), Vec<usize>> = HashMap::new();
     for (index, tile) in tiles.iter().enumerate() {
         if hide_archived && tile.in_archive {
+            continue;
+        }
+        if !collection.accepts(tile) {
             continue;
         }
         let (year, month, _) = civil_from_unix(tile.taken_at);
@@ -138,10 +251,13 @@ fn rebuild(state: &mut GridState, tiles: &[Tile], columns: usize, hide_archived:
     let row_height = TILE + CAPTION + GAP;
     let mut y = 0.0;
 
+    let headings = collection.wants_headings();
     for (group_index, group) in state.groups.iter().enumerate() {
-        state.rows.push(Row::Header(group_index));
-        state.offsets.push(y);
-        y += HEADER;
+        if headings {
+            state.rows.push(Row::Header(group_index));
+            state.offsets.push(y);
+            y += HEADER;
+        }
 
         let mut from = 0;
         while from < group.members.len() {
@@ -159,12 +275,14 @@ fn rebuild(state: &mut GridState, tiles: &[Tile], columns: usize, hide_archived:
 /// Draws the visible part of the grid and says what it needs loaded.
 ///
 /// The grid never touches the device and never decodes anything.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut GridState,
     tiles: &mut [Tile],
     busy: bool,
     hide_archived: bool,
+    collection: Collection,
     revision: u64,
     forced_offset: Option<f32>,
 ) -> GridOutcome {
@@ -175,7 +293,7 @@ pub fn show(
 
     let signature = (columns, hide_archived, tiles.len(), revision);
     if state.built_for != Some(signature) {
-        rebuild(state, tiles, columns, hide_archived);
+        rebuild(state, tiles, columns, hide_archived, collection);
         state.built_for = Some(signature);
     }
 
@@ -185,7 +303,7 @@ pub fn show(
             ui.label(if hide_archived {
                 "Everything here is already in the archive."
             } else {
-                "Nothing to show yet."
+                "Nothing in this collection."
             });
         });
         return outcome;
@@ -503,8 +621,15 @@ pub fn selected_paths(tiles: &[Tile]) -> HashSet<String> {
     tiles.iter().filter(|t| t.selected).map(|t| t.entry.path.clone()).collect()
 }
 
-pub fn set_all_selected(tiles: &mut [Tile], selected: bool) {
+/// Selects or clears everything in the collection currently on screen.
+///
+/// Scoped to the collection on purpose: "select all" inside Videos should not
+/// quietly pick up six thousand screenshots as well.
+pub fn set_all_selected(tiles: &mut [Tile], selected: bool, collection: Collection) {
     for tile in tiles.iter_mut() {
+        if !collection.accepts(tile) {
+            continue;
+        }
         // Never select something already safely in the archive.
         tile.selected = selected && !tile.in_archive;
     }
@@ -572,7 +697,7 @@ mod tests {
     fn groups_by_month_newest_first() {
         let tiles = tiles();
         let mut state = GridState::default();
-        rebuild(&mut state, &tiles, 4, false);
+        rebuild(&mut state, &tiles, 4, false, Collection::Everything);
 
         let labels: Vec<&str> = state.groups.iter().map(|g| g.label.as_str()).collect();
         assert_eq!(labels, ["January 2026", "December 2025", "November 2025"]);
@@ -589,10 +714,10 @@ mod tests {
         let tiles = tiles();
         let mut state = GridState::default();
 
-        rebuild(&mut state, &tiles, 4, false);
+        rebuild(&mut state, &tiles, 4, false, Collection::Everything);
         assert_eq!(state.groups.len(), 3, "November exists while archived files show");
 
-        rebuild(&mut state, &tiles, 4, true);
+        rebuild(&mut state, &tiles, 4, true, Collection::Everything);
         let labels: Vec<&str> = state.groups.iter().map(|g| g.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -606,7 +731,7 @@ mod tests {
         let tiles = tiles();
         let mut state = GridState::default();
         // One column, so every tile needs its own row and the shape is plain.
-        rebuild(&mut state, &tiles, 1, false);
+        rebuild(&mut state, &tiles, 1, false, Collection::Everything);
 
         let shape: Vec<&str> = state
             .rows
@@ -623,7 +748,7 @@ mod tests {
     fn offsets_are_ordered_and_match_the_row_heights() {
         let tiles = tiles();
         let mut state = GridState::default();
-        rebuild(&mut state, &tiles, 4, false);
+        rebuild(&mut state, &tiles, 4, false, Collection::Everything);
 
         assert_eq!(
             state.offsets.len(),
@@ -650,8 +775,8 @@ mod tests {
         let tiles = tiles();
         let mut narrow = GridState::default();
         let mut wide = GridState::default();
-        rebuild(&mut narrow, &tiles, 1, false);
-        rebuild(&mut wide, &tiles, 4, false);
+        rebuild(&mut narrow, &tiles, 1, false, Collection::Everything);
+        rebuild(&mut wide, &tiles, 4, false, Collection::Everything);
 
         assert!(
             wide.rows.len() < narrow.rows.len(),
@@ -660,9 +785,70 @@ mod tests {
     }
 
     #[test]
+    fn collections_split_a_real_library_the_way_it_is_actually_shaped() {
+        // Proportions from a real device: mostly screenshots and photos,
+        // with videos a small but heavy minority.
+        let mut t = tiles();
+        t.push(Tile::new(at(DEC20, "IMG_0005.PNG", 500), false, "k5".into()));
+        t.push(Tile::new(at(DEC20, "IMG_0006.MP4", 600), false, "k6".into()));
+
+        let by: HashMap<String, usize> = collections(&t)
+            .into_iter()
+            .map(|e| (e.label, e.total))
+            .collect();
+
+        assert_eq!(by.get("Everything"), Some(&6));
+        // A PNG is a screenshot, not a photo: that split is the whole point.
+        assert_eq!(by.get("Screenshots"), Some(&2), "IMG_0003.PNG and IMG_0005.PNG");
+        assert_eq!(by.get("Photos"), Some(&2), "the HEIC and the JPG; PNGs are screenshots");
+        assert_eq!(by.get("Videos"), Some(&2), "the MOV and the MP4");
+        assert_eq!(by.get("December 2025"), Some(&4));
+    }
+
+    #[test]
+    fn an_empty_collection_is_not_offered() {
+        // No videos here, so Videos must not appear as a dead entry.
+        let t = vec![Tile::new(at(DEC20, "IMG_0001.HEIC", 1), false, "k".into())];
+        let labels: Vec<String> = collections(&t).into_iter().map(|e| e.label).collect();
+        assert!(!labels.contains(&"Videos".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Everything".to_string()));
+    }
+
+    #[test]
+    fn a_collection_only_lays_out_its_own_tiles() {
+        let tiles = tiles();
+        let mut state = GridState::default();
+
+        rebuild(&mut state, &tiles, 4, false, Collection::Everything);
+        let everything: usize = state.groups.iter().map(|g| g.members.len()).sum();
+        assert_eq!(everything, 4);
+
+        rebuild(&mut state, &tiles, 4, false, Collection::Videos);
+        let videos: usize = state.groups.iter().map(|g| g.members.len()).sum();
+        assert_eq!(videos, 1, "only IMG_0004.MOV");
+
+        // A single month needs no month headings; they would say nothing.
+        rebuild(&mut state, &tiles, 4, false, Collection::Month(2025, 12));
+        assert!(
+            state.rows.iter().all(|r| matches!(r, Row::Tiles { .. })),
+            "a month collection should not repeat its own name as a heading"
+        );
+    }
+
+    #[test]
+    fn selecting_all_stays_inside_the_collection_on_screen() {
+        let mut tiles = tiles();
+        set_all_selected(&mut tiles, true, Collection::Videos);
+
+        assert!(tiles[3].selected, "the MOV is in Videos");
+        assert!(!tiles[0].selected, "the HEIC is not");
+        assert_eq!(selection_summary(&tiles).0, 1);
+    }
+
+    #[test]
     fn select_all_never_picks_something_already_archived() {
         let mut tiles = tiles();
-        set_all_selected(&mut tiles, true);
+        set_all_selected(&mut tiles, true, Collection::Everything);
 
         assert!(tiles[0].selected);
         assert!(!tiles[1].selected, "already in the archive, so nothing to do");
