@@ -866,3 +866,473 @@ pub fn verify(manifest: &Manifest, options: &ImportOptions) -> Result<VerifyRepo
     report.duration = started.elapsed();
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::LocalDirSource;
+    use crate::testutil::Scratch;
+
+    /// Minimal but real JPEG bytes, so nom-exif has something valid to refuse
+    /// rather than something malformed to choke on.
+    fn jpeg_bytes(seed: u8) -> Vec<u8> {
+        let image = media::DecodedImage::new(8, 8, vec![seed; 8 * 8 * 3])
+            .expect("test image is well formed");
+        let scratch = Scratch::new("jpeg-seed");
+        let path = scratch.join("seed.jpg");
+        media::write_jpeg(&image, None, &path, 80).expect("encoding works");
+        std::fs::read(&path).expect("file exists")
+    }
+
+    fn fixture() -> Scratch {
+        let scratch = Scratch::new("importer");
+        scratch.file("device/DCIM/100APPLE/IMG_0001.JPG", &jpeg_bytes(10));
+        scratch.file("device/DCIM/100APPLE/IMG_0001.MOV", b"a fake live photo video");
+        scratch.file("device/DCIM/100APPLE/IMG_0002.JPG", &jpeg_bytes(20));
+        scratch.file("device/DCIM/101APPLE/IMG_0003.JPG", &jpeg_bytes(30));
+        scratch.file("device/DCIM/PhotoData/cache.bin", b"must never be copied");
+        scratch
+    }
+
+    fn options(scratch: &Scratch) -> ImportOptions {
+        ImportOptions::new(scratch.join("archive"))
+    }
+
+    fn open_manifest(options: &ImportOptions) -> Manifest {
+        std::fs::create_dir_all(options.manifest_path().parent().unwrap_or(Path::new(".")))
+            .expect("work dir can be created");
+        Manifest::open(options.manifest_path()).expect("manifest opens")
+    }
+
+    #[test]
+    fn heic_mode_parses_and_rejects_nonsense() {
+        assert_eq!(HeicMode::parse("both").expect("valid"), HeicMode::Both);
+        assert_eq!(HeicMode::parse("jpeg").expect("valid"), HeicMode::Jpeg);
+        assert_eq!(HeicMode::parse("original").expect("valid"), HeicMode::Original);
+        assert_eq!(HeicMode::default(), HeicMode::Both);
+        let error = HeicMode::parse("webp").expect_err("invalid mode is refused");
+        assert!(error.to_string().contains("original, jpeg or both"));
+    }
+
+    #[test]
+    fn dated_subdir_matches_the_agreed_layout() {
+        // 2026-11-15T00:00:00Z
+        let path = dated_subdir(1_794_700_800);
+        assert_eq!(path, PathBuf::from("2026").join("2026-11"));
+    }
+
+    #[test]
+    fn scan_finds_everything_then_nothing() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+        let first = scan(&mut source, &manifest).expect("scan works");
+        assert_eq!(first.new.len(), 4, "four media files, PhotoData excluded");
+        assert_eq!(first.already_imported, 0);
+        assert_eq!(first.live_photo_groups, 1, "IMG_0001 is a Live Photo pair");
+
+        import(&mut source, &manifest, &options).expect("import works");
+
+        let second = scan(&mut source, &manifest).expect("scan works");
+        assert_eq!(second.new.len(), 0);
+        assert_eq!(second.already_imported, 4);
+        assert_eq!(second.new_bytes, 0);
+    }
+
+    #[test]
+    fn second_import_copies_nothing_and_everything_stays_verified() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+        let first = import(&mut source, &manifest, &options).expect("import works");
+        assert_eq!(first.imported, 4);
+        assert!(first.skipped.is_empty(), "nothing should fail: {:?}", first.skipped);
+        assert!(first.verified);
+
+        let second = import(&mut source, &manifest, &options).expect("second import works");
+        assert_eq!(second.imported, 0, "the definition of done for M2");
+        assert_eq!(second.already_imported, 4);
+
+        let verified = verify(&manifest, &options).expect("verify works");
+        assert_eq!(verified.checked, 4);
+        assert_eq!(verified.ok, 4);
+        assert!(verified.corrupt.is_empty());
+        assert!(verified.missing.is_empty());
+    }
+
+    #[test]
+    fn photodata_is_never_copied() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+        import(&mut source, &manifest, &options).expect("import works");
+
+        let mut found = Vec::new();
+        walk(&options.archive_root, &mut found);
+        assert!(
+            found.iter().all(|p| !p.to_string_lossy().contains("cache.bin")),
+            "PhotoData leaked into the archive: {found:?}"
+        );
+    }
+
+    #[test]
+    fn files_land_in_dated_folders_and_keep_their_timestamps() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+
+        let source_file = scratch.join("device/DCIM/100APPLE/IMG_0002.JPG");
+        let original = std::fs::metadata(&source_file)
+            .and_then(|m| m.modified())
+            .expect("source has a timestamp");
+
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+        import(&mut source, &manifest, &options).expect("import works");
+
+        let records = manifest.imported().expect("query works");
+        let record = records
+            .iter()
+            .find(|r| r.file_name == "IMG_0002.JPG")
+            .expect("the file was recorded");
+
+        // Two path components: YYYY then YYYY-MM.
+        let parts: Vec<_> = record.destination.components().collect();
+        assert_eq!(parts.len(), 3, "expected YYYY/YYYY-MM/file, got {:?}", record.destination);
+
+        let archived = options.archive_root.join(&record.destination);
+        let kept = std::fs::metadata(&archived)
+            .and_then(|m| m.modified())
+            .expect("archived file has a timestamp");
+        let drift = kept
+            .duration_since(original)
+            .or_else(|_| original.duration_since(kept))
+            .expect("timestamps are comparable");
+        assert!(drift < Duration::from_secs(2), "timestamp was not preserved: {drift:?}");
+    }
+
+    #[test]
+    fn live_photo_pair_is_marked_as_one_item() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+        let report = import(&mut source, &manifest, &options).expect("import works");
+        assert_eq!(report.live_photos, 1);
+
+        let records = manifest.imported().expect("query works");
+        let grouped: Vec<_> = records
+            .iter()
+            .filter(|r| r.live_photo_group.as_deref() == Some("IMG_0001"))
+            .collect();
+        assert_eq!(grouped.len(), 2, "both halves carry the group marker");
+        assert_eq!(manifest.summary().expect("summary works").live_photos, 1);
+    }
+
+    #[test]
+    fn duplicate_names_in_different_folders_both_survive() {
+        let scratch = Scratch::new("importer-dupes");
+        // Same name, different content, different folders: both are real
+        // photos and neither may overwrite the other.
+        scratch.file("device/DCIM/100APPLE/IMG_0001.JPG", &jpeg_bytes(1));
+        scratch.file("device/DCIM/101APPLE/IMG_0001.JPG", &jpeg_bytes(200));
+
+        let options = ImportOptions::new(scratch.join("archive"));
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+        let report = import(&mut source, &manifest, &options).expect("import works");
+        assert_eq!(report.imported, 2, "both files were imported: {:?}", report.skipped);
+
+        let records = manifest.imported().expect("query works");
+        let destinations: std::collections::HashSet<_> =
+            records.iter().map(|r| r.destination.clone()).collect();
+        assert_eq!(destinations.len(), 2, "they went to different paths");
+    }
+
+    /// A source where one chosen file always fails to read, the way a device
+    /// behaves when a photo is mid-write or the cable glitches.
+    struct FlakySource {
+        inner: LocalDirSource,
+        fails: String,
+    }
+
+    impl FileSource for FlakySource {
+        fn device_id(&self) -> &str {
+            self.inner.device_id()
+        }
+
+        fn list(&mut self) -> Result<Vec<SourceEntry>> {
+            self.inner.list()
+        }
+
+        fn copy_to(&mut self, path: &str, sink: &mut dyn Write) -> Result<u64> {
+            if path.ends_with(&self.fails) {
+                return Err(Error::ReadSource {
+                    path: path.to_string(),
+                    source: std::io::Error::other("device stopped responding"),
+                });
+            }
+            self.inner.copy_to(path, sink)
+        }
+    }
+
+    #[test]
+    fn one_failing_file_is_skipped_with_a_next_step_and_the_rest_continue() {
+        let scratch = Scratch::new("importer-partial-failure");
+        scratch.file("device/DCIM/100APPLE/IMG_0001.JPG", &jpeg_bytes(5));
+        scratch.file("device/DCIM/100APPLE/IMG_0002.JPG", &jpeg_bytes(6));
+        scratch.file("device/DCIM/100APPLE/IMG_0003.JPG", &jpeg_bytes(7));
+
+        let options = ImportOptions::new(scratch.join("archive"));
+        let manifest = open_manifest(&options);
+        let mut source = FlakySource {
+            inner: LocalDirSource::new(scratch.join("device"), "DEVICE-A"),
+            fails: "IMG_0002.JPG".to_string(),
+        };
+
+        let report = import(&mut source, &manifest, &options).expect("import does not abort");
+        assert_eq!(report.imported, 2, "the other two still made it");
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].file_name, "IMG_0002.JPG");
+        assert!(!report.skipped[0].next_step.is_empty(), "a skip must say what to do");
+
+        // And the skip is traceable afterwards, not merely counted.
+        let failures = manifest.failures().expect("query works");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].file_name, "IMG_0002.JPG");
+
+        // Nothing half-written was left in the archive for the failed file.
+        let mut found = Vec::new();
+        walk(&options.archive_root, &mut found);
+        assert!(
+            found.iter().all(|p| !p.to_string_lossy().contains("IMG_0002")),
+            "the failed file left something behind: {found:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_can_only_be_claimed_once_even_under_contention() {
+        // This is the race the importer must not have: two workers converting
+        // two different photos that happen to share a filename.
+        let scratch = Scratch::new("importer-reserve");
+        let dir = scratch.join("dated");
+        std::fs::create_dir_all(&dir).expect("dir can be created");
+
+        let claimed: Vec<PathBuf> = (0..8)
+            .into_par_iter()
+            .map(|_| reserve_unique_path(&dir, "IMG_0001.JPG").expect("a name is claimed"))
+            .collect();
+
+        let distinct: std::collections::HashSet<_> = claimed.iter().collect();
+        assert_eq!(distinct.len(), 8, "every worker got its own name: {claimed:?}");
+    }
+
+    #[test]
+    fn a_truncated_read_is_refused_rather_than_archived() {
+        let scratch = Scratch::new("importer-truncated");
+        let path = scratch.file("device/DCIM/100APPLE/IMG_0001.JPG", &jpeg_bytes(9));
+
+        let options = ImportOptions::new(scratch.join("archive"));
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+        let mut listed = source.list().expect("listing works");
+
+        // Claim the file is bigger than it is, the way iOS does when it is
+        // still writing. The copy must be rejected, not silently accepted.
+        listed[0].size += 1_000;
+        let staging = options.staging_dir();
+        std::fs::create_dir_all(&staging).expect("staging can be created");
+        let error = stage_one(&mut source, &listed[0], &staging)
+            .expect_err("a short read must be an error");
+        assert!(matches!(error, Error::SizeChanged { .. }), "got {error}");
+        assert!(error.next_step().contains("again"));
+        let _ = path;
+    }
+
+    #[test]
+    fn verify_notices_corruption_and_a_missing_file() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+        import(&mut source, &manifest, &options).expect("import works");
+
+        let records = manifest.imported().expect("query works");
+        let first = options.archive_root.join(&records[0].destination);
+        let second = options.archive_root.join(&records[1].destination);
+
+        // Simulate bit rot, and a file deleted behind our back.
+        std::fs::write(&first, b"rotted").expect("the file can be overwritten");
+        std::fs::remove_file(&second).expect("the file can be removed");
+
+        let report = verify(&manifest, &options).expect("verify works");
+        assert_eq!(report.corrupt.len(), 1, "corruption was detected");
+        assert_eq!(report.missing.len(), 1, "the missing file was detected");
+        assert_eq!(report.ok, report.checked - 2);
+    }
+
+    #[test]
+    fn nothing_is_left_in_the_staging_area_after_a_clean_run() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+        import(&mut source, &manifest, &options).expect("import works");
+
+        let mut leftovers = Vec::new();
+        walk(&options.staging_dir(), &mut leftovers);
+        assert!(leftovers.is_empty(), "staged files were left behind: {leftovers:?}");
+    }
+
+    /// All three --heic modes, driven through the real engine with a real
+    /// HEIF file. This is what proves the mode semantics rather than assuming
+    /// them: what is kept, what is converted, and that a thumbnail always
+    /// exists for the grid in M4.
+    #[cfg(feature = "heic")]
+    #[test]
+    fn heic_modes_keep_exactly_what_they_promise() {
+        for (mode, keeps_heic, wants_jpeg) in [
+            (HeicMode::Original, true, false),
+            (HeicMode::Jpeg, false, true),
+            (HeicMode::Both, true, true),
+        ] {
+            let scratch = Scratch::new("importer-heic-mode");
+            let heic = scratch.join("device/DCIM/100APPLE/IMG_0100.HEIC");
+            if crate::media::write_test_heif(&heic, 64, 48).is_none() {
+                eprintln!("skipped: libheif has no usable encoder plugin on this machine");
+                return;
+            }
+
+            let mut options = ImportOptions::new(scratch.join("archive"));
+            options.heic = mode;
+            let manifest = open_manifest(&options);
+            let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+            let report = import(&mut source, &manifest, &options).expect("import works");
+            assert_eq!(report.imported, 1, "{mode:?} imported nothing: {:?}", report.skipped);
+            assert!(
+                report.warnings.is_empty(),
+                "{mode:?} produced conversion warnings: {:?}",
+                report.warnings
+            );
+
+            let mut archived = Vec::new();
+            walk(&options.archive_root, &mut archived);
+            let names: Vec<String> = archived
+                .iter()
+                .filter(|p| !p.to_string_lossy().contains(".labuh"))
+                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                .collect();
+
+            assert_eq!(
+                names.iter().any(|n| n == "IMG_0100.HEIC"),
+                keeps_heic,
+                "{mode:?}: wrong decision about keeping the original, archive holds {names:?}"
+            );
+            assert_eq!(
+                names.iter().any(|n| n == "IMG_0100.jpg"),
+                wants_jpeg,
+                "{mode:?}: wrong decision about the JPEG, archive holds {names:?}"
+            );
+            assert_eq!(
+                report.jpegs_written,
+                usize::from(wants_jpeg),
+                "{mode:?}: jpegs_written disagrees with the archive"
+            );
+
+            // Whatever the mode, the grid still needs a thumbnail.
+            let mut thumbs = Vec::new();
+            walk(&options.thumbnail_dir(), &mut thumbs);
+            assert_eq!(thumbs.len(), 1, "{mode:?}: expected one cached thumbnail");
+
+            // And the archived file is the one the manifest points at.
+            let records = manifest.imported().expect("query works");
+            assert_eq!(records.len(), 1);
+            let pointed_at = options.archive_root.join(&records[0].destination);
+            assert!(
+                pointed_at.exists(),
+                "{mode:?}: manifest points at {} which is not there",
+                pointed_at.display()
+            );
+        }
+    }
+
+    /// A HEIC the decoder cannot read must still reach the archive. Losing a
+    /// photo because we could not make a JPEG of it would be the worst
+    /// possible trade.
+    #[test]
+    fn an_undecodable_heic_is_still_copied_and_only_warned_about() {
+        let scratch = Scratch::new("importer-bad-heic");
+        // Valid-looking name, contents libheif cannot possibly decode. This is
+        // what ProRAW or an unknown Apple variant looks like to us.
+        scratch.file("device/DCIM/100APPLE/IMG_0200.HEIC", b"not really a HEIC file at all");
+
+        let options = ImportOptions::new(scratch.join("archive"));
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+        let report = import(&mut source, &manifest, &options).expect("import works");
+        assert_eq!(report.imported, 1, "the file still has to be archived");
+        assert!(report.skipped.is_empty(), "a decode failure is not a skip");
+        assert_eq!(report.warnings.len(), 1, "but it is reported");
+        assert_eq!(report.jpegs_written, 0);
+
+        let records = manifest.imported().expect("query works");
+        let archived = options.archive_root.join(&records[0].destination);
+        assert!(archived.exists(), "the original must be on disk");
+        assert_eq!(
+            archived.file_name().unwrap_or_default(),
+            "IMG_0200.HEIC",
+            "the original keeps its name"
+        );
+
+        // No empty JPEG left sitting in the archive pretending to be a photo.
+        let mut archived_all = Vec::new();
+        walk(&options.archive_root, &mut archived_all);
+        assert!(
+            archived_all.iter().all(|p| p.extension().unwrap_or_default() != "jpg"
+                || p.to_string_lossy().contains(".labuh")),
+            "an empty JPEG placeholder was left behind: {archived_all:?}"
+        );
+    }
+
+    #[test]
+    fn headline_reads_like_the_brief_asks() {
+        let report = ImportReport {
+            imported: 327,
+            bytes: 1_200_000_000,
+            live_photos: 4,
+            skipped: vec![Skipped {
+                source_path: "/DCIM/100APPLE/IMG_9999.HEIC".into(),
+                file_name: "IMG_9999.HEIC".into(),
+                reason: "decode failed".into(),
+                next_step: "Run it again.",
+            }],
+            verified: true,
+            ..Default::default()
+        };
+        let headline = report.headline();
+        assert!(headline.contains("327 new files"), "{headline}");
+        assert!(headline.contains("1.2 GB"), "{headline}");
+        assert!(headline.contains("4 Live Photos"), "{headline}");
+        assert!(headline.contains("1 skipped because of errors"), "{headline}");
+        assert!(headline.contains("all verified"), "{headline}");
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+}
