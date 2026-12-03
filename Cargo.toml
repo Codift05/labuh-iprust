@@ -38,3 +38,8 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "rustcrypto",
 ] }
 tokio = { version = "1.54", features = ["rt-multi-thread"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
