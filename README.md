@@ -64,6 +64,35 @@ sudo pacman -S libheif usbmuxd libimobiledevice
 makepkg -si          # from packaging/PKGBUILD
 ```
 
+### Building the packages yourself
+
+```sh
+make rpm             # Fedora: tarballs, sources into place, rpmbuild
+makepkg -si          # Arch, from packaging/PKGBUILD
+```
+
+`make rpm` exists because the two easy mistakes are forgetting to copy the
+tarballs into `~/rpmbuild/SOURCES` and forgetting that **rpm cannot see a
+rustup toolchain**. If you installed Rust with rustup rather than
+`dnf install rust cargo`, rpm refuses the build with:
+
+```
+error: Failed build dependencies:
+        cargo is needed by labuh-0.1.0-1.fc43.x86_64
+        rust is needed by labuh-0.1.0-1.fc43.x86_64
+```
+
+`make rpm` detects that and passes `--without distro_rust`, which drops just
+those two build requirements while still checking that libheif is installed.
+By hand that is:
+
+```sh
+rpmbuild -ba --without distro_rust ~/rpmbuild/SPECS/labuh.spec
+```
+
+Prefer this over `--nodeps`, which switches off every check including libheif
+and then fails much later and much less clearly.
+
 ### From source
 
 ```sh
