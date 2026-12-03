@@ -81,3 +81,19 @@ dist: vendor
 		m0-archive.sh labuh-core labuh-cli labuh-gui packaging
 	tar czf labuh-vendor-$(VERSION).tar.gz vendor
 	@echo "built labuh-$(VERSION).tar.gz and labuh-vendor-$(VERSION).tar.gz"
+
+RPMTOP ?= $(HOME)/rpmbuild
+# rpm cannot see a rustup toolchain, so when Fedora's own cargo package is not
+# installed, tell the spec not to ask for it. This is narrower than --nodeps,
+# which would also stop rpm checking that libheif is there.
+RPMFLAGS ?= $(shell rpm -q cargo >/dev/null 2>&1 || echo --without distro_rust)
+
+# Puts the sources where rpmbuild looks for them, which is the step that is
+# easy to forget and gives a confusing error when you do.
+rpm: dist
+	mkdir -p $(RPMTOP)/SOURCES $(RPMTOP)/SPECS
+	cp labuh-$(VERSION).tar.gz labuh-vendor-$(VERSION).tar.gz $(RPMTOP)/SOURCES/
+	cp packaging/labuh.spec $(RPMTOP)/SPECS/
+	rpmbuild -ba $(RPMFLAGS) $(RPMTOP)/SPECS/labuh.spec
+	@echo
+	@ls -1 $(RPMTOP)/RPMS/*/labuh-*.rpm
