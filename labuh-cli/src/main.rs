@@ -230,6 +230,13 @@ fn scan(cli: &Cli, options: &ImportOptions) -> Result<()> {
     println!("New bytes                {}", format_bytes(result.new_bytes));
     println!("Live Photo pairs         {}", result.live_photo_groups);
 
+    if !result.by_extension.is_empty() {
+        println!("\nWhat is on the source, by file type:");
+        for (ext, count) in result.by_extension.iter().take(12) {
+            println!("  .{ext:<10}{count:>8}");
+        }
+    }
+
     if result.new.is_empty() {
         println!("\nNothing to do. The archive already holds everything on this source.");
         return Ok(());

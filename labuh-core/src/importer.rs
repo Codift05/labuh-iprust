@@ -134,6 +134,12 @@ pub struct ScanResult {
     pub new_bytes: u64,
     /// Live Photo pairs among the new files.
     pub live_photo_groups: usize,
+    /// Every file on the source counted by lowercase extension, whether new
+    /// or not. This is here so a surprising figure can be checked rather than
+    /// taken on trust: if the Live Photo count looks wrong, the number of
+    /// .mov files next to it says whether the detection or the library is the
+    /// odd one.
+    pub by_extension: Vec<(String, usize)>,
 }
 
 /// A file that did not make it, kept so it can be chased down later rather
@@ -215,6 +221,7 @@ fn scan_entries(
     manifest: &Manifest,
 ) -> Result<ScanResult> {
     let groups = live_photo_groups(&entries);
+    let counted = entries.clone();
 
     let mut result = ScanResult::default();
     for entry in entries {
@@ -233,7 +240,52 @@ fn scan_entries(
         }
     }
     result.live_photo_groups = seen.len();
+    result.by_extension = extension_counts(&counted);
     Ok(result)
+}
+
+fn extension_counts(entries: &[SourceEntry]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for entry in entries {
+        let ext = entry.extension_lower();
+        let ext = if ext.is_empty() { "(none)".to_string() } else { ext };
+        *counts.entry(ext).or_default() += 1;
+    }
+    let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// A Live Photo is an image and a video sitting in the same folder under the
+/// same stem. Nothing else links them, so that is what we match on.
+fn live_photo_groups(entries: &[SourceEntry]) -> HashMap<String, String> {
+    let mut by_key: HashMap<String, (bool, bool)> = HashMap::new();
+    for entry in entries {
+        let slot = by_key.entry(group_key(entry)).or_insert((false, false));
+        if entry.is_image() {
+            slot.0 = true;
+        }
+        if entry.is_video() {
+            slot.1 = true;
+        }
+    }
+
+    by_key
+        .into_iter()
+        .filter(|(_, (has_image, has_video))| *has_image && *has_video)
+        .map(|(key, _)| {
+            let stem = key.rsplit('/').next().unwrap_or(&key).to_string();
+            (key, stem)
+        })
+        .collect()
+}
+
+fn group_key(entry: &SourceEntry) -> String {
+    let parent = match entry.path.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    };
+    format!("{parent}/{}", entry.stem())
 }
 
 // ----------------------------------------------------------------- importing
@@ -919,6 +971,27 @@ mod tests {
         // 2026-11-15T00:00:00Z
         let path = dated_subdir(1_794_700_800);
         assert_eq!(path, PathBuf::from("2026").join("2026-11"));
+    }
+
+    #[test]
+    fn scan_reports_what_the_library_is_made_of() {
+        let scratch = fixture();
+        let options = options(&scratch);
+        let manifest = open_manifest(&options);
+        let mut source = LocalDirSource::new(scratch.join("device"), "DEVICE-A");
+
+        let result = scan(&mut source, &manifest).expect("scan works");
+        let counts: HashMap<&str, usize> = result
+            .by_extension
+            .iter()
+            .map(|(ext, n)| (ext.as_str(), *n))
+            .collect();
+
+        assert_eq!(counts.get("jpg"), Some(&3));
+        assert_eq!(counts.get("mov"), Some(&1));
+        assert_eq!(counts.get("bin"), None, "PhotoData is excluded from the breakdown too");
+        // Sorted by count, descending: the biggest group is first.
+        assert_eq!(result.by_extension[0].0, "jpg");
     }
 
     #[test]
