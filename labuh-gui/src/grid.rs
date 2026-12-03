@@ -529,3 +529,189 @@ pub fn make_texture(
 pub fn index_by_key(tiles: &[Tile]) -> HashMap<String, usize> {
     tiles.iter().enumerate().map(|(i, t)| (t.key.clone(), i)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: i64, name: &str, size: u64) -> SourceEntry {
+        SourceEntry {
+            path: format!("/DCIM/100APPLE/{name}"),
+            file_name: name.to_string(),
+            size,
+            modified: UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64),
+        }
+    }
+
+    // 2025-12-20, 2025-12-12, 2025-11-03, 2026-01-02
+    const DEC20: i64 = 1_766_188_800;
+    const DEC12: i64 = 1_765_497_600;
+    const NOV03: i64 = 1_762_128_000;
+    const JAN02: i64 = 1_767_312_000;
+
+    fn tiles() -> Vec<Tile> {
+        vec![
+            Tile::new(at(DEC12, "IMG_0001.HEIC", 100), false, "k1".into()),
+            Tile::new(at(NOV03, "IMG_0002.JPG", 200), true, "k2".into()),
+            Tile::new(at(JAN02, "IMG_0003.PNG", 300), false, "k3".into()),
+            Tile::new(at(DEC20, "IMG_0004.MOV", 400), false, "k4".into()),
+        ]
+    }
+
+    #[test]
+    fn converts_timestamps_to_the_right_civil_date() {
+        assert_eq!(civil_from_unix(0), (1970, 1, 1));
+        assert_eq!(civil_from_unix(DEC20), (2025, 12, 20));
+        assert_eq!(civil_from_unix(NOV03), (2025, 11, 3));
+        assert_eq!(civil_from_unix(JAN02), (2026, 1, 2));
+        // A leap day, which is where naive date arithmetic usually breaks.
+        assert_eq!(civil_from_unix(1_709_164_800), (2024, 2, 29));
+    }
+
+    #[test]
+    fn groups_by_month_newest_first() {
+        let tiles = tiles();
+        let mut state = GridState::default();
+        rebuild(&mut state, &tiles, 4, false);
+
+        let labels: Vec<&str> = state.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, ["January 2026", "December 2025", "November 2025"]);
+
+        // Within December, the later photo comes first.
+        let december = &state.groups[1];
+        assert_eq!(december.members.len(), 2);
+        assert_eq!(tiles[december.members[0]].entry.file_name, "IMG_0004.MOV");
+        assert_eq!(tiles[december.members[1]].entry.file_name, "IMG_0001.HEIC");
+    }
+
+    #[test]
+    fn hiding_archived_files_drops_whole_months_that_become_empty() {
+        let tiles = tiles();
+        let mut state = GridState::default();
+
+        rebuild(&mut state, &tiles, 4, false);
+        assert_eq!(state.groups.len(), 3, "November exists while archived files show");
+
+        rebuild(&mut state, &tiles, 4, true);
+        let labels: Vec<&str> = state.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["January 2026", "December 2025"],
+            "November held only an archived file, so the heading goes too"
+        );
+    }
+
+    #[test]
+    fn the_row_plan_puts_a_heading_above_each_month() {
+        let tiles = tiles();
+        let mut state = GridState::default();
+        // One column, so every tile needs its own row and the shape is plain.
+        rebuild(&mut state, &tiles, 1, false);
+
+        let shape: Vec<&str> = state
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::Header(_) => "H",
+                Row::Tiles { .. } => "T",
+            })
+            .collect();
+        assert_eq!(shape, ["H", "T", "H", "T", "T", "H", "T"]);
+    }
+
+    #[test]
+    fn offsets_are_ordered_and_match_the_row_heights() {
+        let tiles = tiles();
+        let mut state = GridState::default();
+        rebuild(&mut state, &tiles, 4, false);
+
+        assert_eq!(
+            state.offsets.len(),
+            state.rows.len() + 1,
+            "one extra offset so the last row has an end"
+        );
+        for pair in state.offsets.windows(2) {
+            assert!(pair[1] > pair[0], "offsets must increase: {:?}", state.offsets);
+        }
+
+        let row_height = TILE + CAPTION + GAP;
+        for (index, row) in state.rows.iter().enumerate() {
+            let height = state.offsets[index + 1] - state.offsets[index];
+            let expected = match row {
+                Row::Header(_) => HEADER,
+                Row::Tiles { .. } => row_height,
+            };
+            assert!((height - expected).abs() < 0.01, "row {index} is {height}, want {expected}");
+        }
+    }
+
+    #[test]
+    fn wider_windows_pack_more_tiles_into_a_row() {
+        let tiles = tiles();
+        let mut narrow = GridState::default();
+        let mut wide = GridState::default();
+        rebuild(&mut narrow, &tiles, 1, false);
+        rebuild(&mut wide, &tiles, 4, false);
+
+        assert!(
+            wide.rows.len() < narrow.rows.len(),
+            "four columns should need fewer rows than one"
+        );
+    }
+
+    #[test]
+    fn select_all_never_picks_something_already_archived() {
+        let mut tiles = tiles();
+        set_all_selected(&mut tiles, true);
+
+        assert!(tiles[0].selected);
+        assert!(!tiles[1].selected, "already in the archive, so nothing to do");
+
+        let (count, bytes) = selection_summary(&tiles);
+        assert_eq!(count, 3);
+        assert_eq!(bytes, 100 + 300 + 400);
+    }
+
+    #[test]
+    fn selected_paths_are_what_the_engine_is_given() {
+        let mut tiles = tiles();
+        tiles[0].selected = true;
+        tiles[2].selected = true;
+
+        let paths = selected_paths(&tiles);
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains("/DCIM/100APPLE/IMG_0001.HEIC"));
+        assert!(paths.contains("/DCIM/100APPLE/IMG_0003.PNG"));
+    }
+
+    #[test]
+    fn long_names_are_shortened_from_the_middle() {
+        assert_eq!(shorten("IMG_0001.HEIC"), "IMG_0001.HEIC");
+        let long = shorten("a-very-long-screenshot-name-indeed.png");
+        assert!(long.chars().count() <= 18, "{long}");
+        assert!(long.ends_with("png"), "the extension still tells you what it is: {long}");
+    }
+
+    #[test]
+    fn an_image_keeps_its_shape_inside_a_square_tile() {
+        let into = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(132.0, 132.0));
+
+        let wide = fit(egui::vec2(256.0, 128.0), into);
+        assert!((wide.width() - 132.0).abs() < 0.01);
+        assert!((wide.height() - 66.0).abs() < 0.01);
+
+        let tall = fit(egui::vec2(128.0, 256.0), into);
+        assert!((tall.height() - 132.0).abs() < 0.01);
+        assert!((tall.width() - 66.0).abs() < 0.01);
+
+        assert!((wide.center() - into.center()).length() < 0.01);
+        assert_eq!(fit(egui::vec2(0.0, 0.0), into), into);
+    }
+
+    #[test]
+    fn make_texture_refuses_a_buffer_that_is_too_short() {
+        let ctx = egui::Context::default();
+        assert!(make_texture(&ctx, "t", 4, 4, &[0; 10]).is_none());
+        assert!(make_texture(&ctx, "t", 0, 4, &[0; 48]).is_none());
+    }
+}
