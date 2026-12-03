@@ -17,7 +17,7 @@ APPDIR     = $(DESTDIR)$(PREFIX)/share/applications
 ICONDIR    = $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 DOCDIR     = $(DESTDIR)$(PREFIX)/share/doc/labuh
 
-.PHONY: all build test check install uninstall clean vendor dist
+.PHONY: all build test check install install-cli install-gui uninstall clean vendor dist rpm
 
 all: build
 
@@ -33,13 +33,21 @@ check:
 	desktop-file-validate packaging/labuh.desktop
 	xmllint --noout packaging/labuh.svg
 
-install:
+install: install-cli install-gui
+
+# Split in two because the command line tool links only libheif, while the
+# window additionally needs the whole EGL and Wayland stack at runtime. A
+# machine that only runs scheduled backups should not have to install a
+# graphics driver to do it.
+install-cli:
 	install -Dm0755 target/release/labuh      $(BINDIR)/labuh
+	install -Dm0644 README.md                 $(DOCDIR)/README.md
+	install -Dm0644 DOKUMENTASI.md            $(DOCDIR)/DOKUMENTASI.md
+
+install-gui:
 	install -Dm0755 target/release/labuh-gui  $(BINDIR)/labuh-gui
 	install -Dm0644 packaging/labuh.desktop   $(APPDIR)/labuh.desktop
 	install -Dm0644 packaging/labuh.svg       $(ICONDIR)/labuh.svg
-	install -Dm0644 README.md                 $(DOCDIR)/README.md
-	install -Dm0644 DOKUMENTASI.md            $(DOCDIR)/DOKUMENTASI.md
 
 uninstall:
 	rm -f $(BINDIR)/labuh $(BINDIR)/labuh-gui
