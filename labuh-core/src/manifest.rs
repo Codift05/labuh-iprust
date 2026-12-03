@@ -323,3 +323,155 @@ impl Manifest {
         Ok(Summary { imported, failed, total_bytes, live_photos, dated_from_file })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(name: &str, size: u64, hash: &str) -> Record {
+        Record {
+            device_id: "DEVICE-A".into(),
+            source_path: format!("/DCIM/100APPLE/{name}"),
+            file_name: name.into(),
+            size,
+            captured_at: 1_700_000_000,
+            date_source: DateSource::Exif,
+            blake3: hash.into(),
+            destination: PathBuf::from(format!("2023/2023-11/{name}")),
+            imported_at: 1_700_000_100,
+            status: ImportStatus::Imported,
+            live_photo_group: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn records_and_recognises_a_file() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        assert!(!manifest.is_imported("DEVICE-A", "IMG_0001.HEIC", 100).expect("query works"));
+
+        assert!(manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("insert works"));
+        assert!(manifest.is_imported("DEVICE-A", "IMG_0001.HEIC", 100).expect("query works"));
+    }
+
+    #[test]
+    fn the_same_photo_moved_on_the_device_is_not_imported_twice() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("first insert works");
+
+        // Same device, name, size and content, different folder on the phone.
+        let mut moved = record("IMG_0001.HEIC", 100, "hash-a");
+        moved.source_path = "/DCIM/101APPLE/IMG_0001.HEIC".into();
+        assert!(!manifest.record(&moved).expect("insert runs"), "duplicate must be ignored");
+
+        assert_eq!(manifest.summary().expect("summary works").imported, 1);
+    }
+
+    #[test]
+    fn two_different_photos_sharing_a_name_both_survive() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("first insert works");
+        // Same name, different size and content: a genuinely different photo.
+        assert!(manifest.record(&record("IMG_0001.HEIC", 200, "hash-b")).expect("insert works"));
+
+        assert_eq!(manifest.summary().expect("summary works").imported, 2);
+    }
+
+    #[test]
+    fn a_second_path_to_the_same_content_is_recorded_so_it_is_skipped_later() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("insert works");
+
+        let where_it_is = manifest
+            .destination_for_hash("DEVICE-A", "hash-a")
+            .expect("query works")
+            .expect("the content is known");
+        assert_eq!(where_it_is, PathBuf::from("2023/2023-11/IMG_0001.HEIC"));
+
+        // The same bytes under a different name on the device: record a row
+        // pointing at the file that already exists.
+        let mut second = record("IMG_0001_COPY.HEIC", 100, "hash-a");
+        second.destination = where_it_is.clone();
+        assert!(manifest.record(&second).expect("insert works"));
+
+        // Which is the whole point: the scan now skips it.
+        assert!(
+            manifest
+                .is_imported("DEVICE-A", "IMG_0001_COPY.HEIC", 100)
+                .expect("query works")
+        );
+    }
+
+    #[test]
+    fn counts_a_live_photo_pair_as_one_item() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        let mut image = record("IMG_0001.HEIC", 100, "hash-a");
+        image.live_photo_group = Some("IMG_0001".into());
+        let mut video = record("IMG_0001.MOV", 400, "hash-b");
+        video.live_photo_group = Some("IMG_0001".into());
+        manifest.record(&image).expect("insert works");
+        manifest.record(&video).expect("insert works");
+
+        let summary = manifest.summary().expect("summary works");
+        assert_eq!(summary.imported, 2, "two files are on disk");
+        assert_eq!(summary.live_photos, 1, "but they are one Live Photo");
+        assert_eq!(summary.total_bytes, 500);
+    }
+
+    #[test]
+    fn failures_are_traceable_not_merely_counted() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        let mut failed = record("IMG_0009.HEIC", 10, "hash-z");
+        failed.status = ImportStatus::Failed;
+        failed.error = Some("decode failed: unsupported colour profile".into());
+        manifest.record(&failed).expect("insert works");
+
+        let failures = manifest.failures().expect("query works");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].file_name, "IMG_0009.HEIC");
+        assert_eq!(
+            failures[0].error.as_deref(),
+            Some("decode failed: unsupported colour profile")
+        );
+        // A failed file must never be treated as present in the archive.
+        assert!(!manifest.is_imported("DEVICE-A", "IMG_0009.HEIC", 10).expect("query works"));
+    }
+
+    #[test]
+    fn clearing_failures_leaves_imports_alone() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("insert works");
+        let mut failed = record("IMG_0009.HEIC", 10, "hash-z");
+        failed.status = ImportStatus::Failed;
+        manifest.record(&failed).expect("insert works");
+
+        manifest.clear_failures("DEVICE-A").expect("clear works");
+
+        let summary = manifest.summary().expect("summary works");
+        assert_eq!(summary.imported, 1);
+        assert_eq!(summary.failed, 0);
+    }
+
+    #[test]
+    fn records_which_dates_were_guessed() {
+        let manifest = Manifest::in_memory().expect("manifest opens");
+        let mut guessed = record("IMG_0002.HEIC", 50, "hash-c");
+        guessed.date_source = DateSource::FileModified;
+        manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("insert works");
+        manifest.record(&guessed).expect("insert works");
+
+        assert_eq!(manifest.summary().expect("summary works").dated_from_file, 1);
+    }
+
+    #[test]
+    fn survives_being_reopened() {
+        let scratch = crate::testutil::Scratch::new("manifest-reopen");
+        let path = scratch.join(Manifest::FILE_NAME);
+        {
+            let manifest = Manifest::open(&path).expect("manifest opens");
+            manifest.record(&record("IMG_0001.HEIC", 100, "hash-a")).expect("insert works");
+        }
+        let manifest = Manifest::open(&path).expect("manifest reopens");
+        assert!(manifest.is_imported("DEVICE-A", "IMG_0001.HEIC", 100).expect("query works"));
+    }
+}
