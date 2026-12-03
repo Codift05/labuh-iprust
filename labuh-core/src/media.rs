@@ -339,3 +339,170 @@ pub(crate) fn write_test_heif(path: &Path, width: u32, height: u32) -> Option<()
     ctx.write_to_file(&path.display().to_string()).ok()?;
     Some(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Scratch;
+
+    fn gradient(width: u32, height: u32) -> DecodedImage {
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.push((x % 256) as u8);
+                rgb.push((y % 256) as u8);
+                rgb.push(128);
+            }
+        }
+        DecodedImage::new(width, height, rgb).expect("gradient is well formed")
+    }
+
+    #[test]
+    fn rejects_a_buffer_that_does_not_match_its_dimensions() {
+        assert!(DecodedImage::new(2, 2, vec![0; 11]).is_err());
+        assert!(DecodedImage::new(2, 2, vec![0; 12]).is_ok());
+    }
+
+    #[test]
+    fn thumbnail_fits_the_long_edge_and_keeps_aspect_ratio() {
+        let image = gradient(1024, 768);
+        let small = thumbnail(&image, 256).expect("resize works");
+        assert_eq!(small.width, 256);
+        assert_eq!(small.height, 192);
+        assert_eq!(small.rgb.len(), 256 * 192 * 3);
+    }
+
+    #[test]
+    fn thumbnail_handles_a_portrait_image() {
+        let image = gradient(600, 1200);
+        let small = thumbnail(&image, 256).expect("resize works");
+        assert_eq!(small.height, 256);
+        assert_eq!(small.width, 128);
+    }
+
+    #[test]
+    fn an_image_already_small_is_not_upscaled() {
+        let image = gradient(100, 50);
+        let small = thumbnail(&image, 256).expect("resize works");
+        assert_eq!((small.width, small.height), (100, 50));
+    }
+
+    #[test]
+    fn writes_a_real_jpeg() {
+        let scratch = Scratch::new("media-jpeg");
+        let path = scratch.join("out/photo.jpg");
+        let written = write_jpeg(&gradient(64, 48), None, &path, JPEG_QUALITY)
+            .expect("encoding works");
+
+        let bytes = std::fs::read(&path).expect("file exists");
+        assert_eq!(bytes.len(), written);
+        // SOI marker: every JPEG starts with these two bytes.
+        assert_eq!(&bytes[0..2], &[0xFF, 0xD8]);
+        // EOI marker.
+        assert_eq!(&bytes[bytes.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn carries_the_exif_block_into_the_jpeg() {
+        let scratch = Scratch::new("media-exif");
+        let path = scratch.join("photo.jpg");
+        // A minimal little-endian TIFF header is enough to prove the bytes
+        // travel; parsing it back is nom-exif's job, not ours.
+        let exif: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00LABUHMARKER".to_vec();
+
+        write_jpeg(&gradient(32, 32), Some(&exif), &path, JPEG_QUALITY)
+            .expect("encoding works");
+
+        let bytes = std::fs::read(&path).expect("file exists");
+        let needle = b"Exif\0\0";
+        assert!(
+            bytes.windows(needle.len()).any(|w| w == needle),
+            "the APP1 Exif signature is missing"
+        );
+        assert!(
+            bytes.windows(11).any(|w| w == b"LABUHMARKER"),
+            "the EXIF payload did not survive into the JPEG"
+        );
+    }
+
+    #[test]
+    fn one_decode_produces_both_outputs() {
+        let scratch = Scratch::new("media-both");
+        let jpeg = scratch.join("2026/2026-11/IMG_0001.jpg");
+        let thumb = scratch.join("cache/IMG_0001.jpg");
+
+        let converted =
+            write_jpeg_and_thumbnail(&gradient(800, 600), None, Some(&jpeg), &thumb)
+                .expect("conversion works");
+
+        assert!(jpeg.exists(), "full size JPEG was written");
+        assert!(thumb.exists(), "thumbnail was written");
+        assert!(converted.jpeg_bytes > converted.thumbnail_bytes);
+        assert!(converted.thumbnail_bytes > 0);
+    }
+
+    /// Decodes a real HEIF file produced by libheif itself.
+    ///
+    /// This is the only way to exercise the decode path without an iPhone, and
+    /// it is worth the trouble: the stride de-padding is the most bug-prone
+    /// code in this crate, and a stride mistake smears rows sideways in a way
+    /// only real decoded output reveals.
+    #[cfg(feature = "heic")]
+    #[test]
+    fn decodes_a_real_heif_file_with_rows_in_the_right_place() {
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 32;
+
+        let scratch = Scratch::new("media-heif-roundtrip");
+        let path = scratch.join("fixture.heif");
+        if write_test_heif(&path, WIDTH, HEIGHT).is_none() {
+            eprintln!("skipped: libheif has no usable encoder plugin on this machine");
+            return;
+        }
+
+        let (decoded, _exif) = decode_heic(&path).expect("our own decoder reads it back");
+
+        assert_eq!(decoded.width, WIDTH);
+        assert_eq!(decoded.height, HEIGHT);
+        assert_eq!(
+            decoded.rgb.len(),
+            (WIDTH * HEIGHT * 3) as usize,
+            "the de-strided buffer must be exactly packed"
+        );
+
+        let pixel = |x: u32, y: u32| -> (u8, u8, u8) {
+            let at = ((y * WIDTH + x) * 3) as usize;
+            (decoded.rgb[at], decoded.rgb[at + 1], decoded.rgb[at + 2])
+        };
+        // Corners, away from the chroma-subsampled boundary.
+        for (x, y) in [(2, 2), (2, HEIGHT - 3)] {
+            let (r, _g, b) = pixel(x, y);
+            assert!(r > 180 && b < 80, "({x},{y}) should be red, got {:?}", pixel(x, y));
+        }
+        for (x, y) in [(WIDTH - 3, 2), (WIDTH - 3, HEIGHT - 3)] {
+            let (r, _g, b) = pixel(x, y);
+            assert!(b > 180 && r < 80, "({x},{y}) should be blue, got {:?}", pixel(x, y));
+        }
+
+        // And the whole point: that one decode feeds both outputs.
+        let jpeg = scratch.join("out.jpg");
+        let thumb = scratch.join("thumb.jpg");
+        let converted = write_jpeg_and_thumbnail(&decoded, None, Some(&jpeg), &thumb)
+            .expect("conversion works on real decoded pixels");
+        assert!(converted.jpeg_bytes > 0 && converted.thumbnail_bytes > 0);
+    }
+
+    #[test]
+    fn heic_original_mode_still_writes_a_thumbnail() {
+        // --heic=original keeps no JPEG, but the grid in M4 still needs a
+        // thumbnail, so passing no JPEG path must not skip it.
+        let scratch = Scratch::new("media-thumb-only");
+        let thumb = scratch.join("cache/IMG_0002.jpg");
+
+        let converted = write_jpeg_and_thumbnail(&gradient(400, 400), None, None, &thumb)
+            .expect("conversion works");
+
+        assert_eq!(converted.jpeg_bytes, 0);
+        assert!(thumb.exists());
+    }
+}
