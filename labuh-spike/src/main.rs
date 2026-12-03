@@ -410,6 +410,33 @@ async fn walk_dcim(provider: &UsbmuxdProvider) -> Result<DcimOutcome> {
         }
     }
 
+    // PULL_PHOTOS_DB: fetch the Photos library database so its schema can be
+    // inspected offline. Only runs when asked, because it is 415 MB.
+    if std::env::var_os("LABUH_PULL_PHOTOS_DB").is_some() {
+        use idevice::afc::opcode::AfcFopenMode;
+        use std::io::Write;
+        for name in ["Photos.sqlite", "Photos.sqlite-wal", "Photos.sqlite-shm"] {
+            let remote = format!("/PhotoData/{name}");
+            let Ok(info) = afc.get_file_info(&remote).await else { continue };
+            let out = std::path::Path::new("/tmp/labuh-photosdb").join(name);
+            let _ = std::fs::create_dir_all("/tmp/labuh-photosdb");
+            let Ok(file) = std::fs::File::create(&out) else { continue };
+            let mut w = std::io::BufWriter::new(file);
+            let Ok(mut fd) = afc.open(&remote, AfcFopenMode::RdOnly).await else { continue };
+            let mut total = 0usize;
+            loop {
+                match fd.read_n(1024 * 1024).await {
+                    Ok(chunk) if chunk.is_empty() => break,
+                    Ok(chunk) => { let _ = w.write_all(&chunk); total += chunk.len(); }
+                    Err(_) => break,
+                }
+            }
+            let _ = fd.close().await;
+            let _ = w.flush();
+            println!("  pulled {name}: {} of {}", bytes(total as u64), bytes(info.size as u64));
+        }
+    }
+
     let started = std::time::Instant::now();
     let mut outcome = DcimOutcome { folders: folders.len(), files: 0, bytes: 0 };
     let mut shown = 0usize;
