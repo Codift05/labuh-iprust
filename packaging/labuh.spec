@@ -53,6 +53,10 @@ Requires:       libwayland-client
 Requires:       libwayland-egl
 Requires:       libxkbcommon
 Requires:       libX11
+# Owns /usr/share/icons/hicolor, which this package installs into. Fedora's
+# file triggers refresh the icon cache; what they cannot do is create the
+# directory tree for us.
+Requires:       hicolor-icon-theme
 
 %description gui
 A single window showing the attached iPhone and a virtualised grid of its
