@@ -747,3 +747,137 @@ fn row(ui: &mut egui::Ui, label: &str, value: Option<&str>) {
     }
     ui.end_row();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info() -> DeviceInfo {
+        DeviceInfo {
+            udid: "00008110-001234567890ABCD".to_string(),
+            name: Some("iPhone".to_string()),
+            model: Some("iPhone14,2".to_string()),
+            ios_version: Some("18.1".to_string()),
+            serial: Some("ABCDEF".to_string()),
+            storage_total: Some(128_000_000_000),
+            storage_free: Some(45_200_000_000),
+            battery_percent: Some(82),
+            charging: Some(false),
+            cycle_count: Some(412),
+            design_capacity: Some(3_200),
+            full_charge_capacity: Some(2_880),
+        }
+    }
+
+    /// Runs the real layout code in a headless egui context and returns every
+    /// piece of text it painted.
+    ///
+    /// This is what makes the window testable without opening one: the
+    /// assertions below check what the dashboard actually says, not what we
+    /// hope it says.
+    fn rendered(build: impl Fn(&mut egui::Ui)) -> String {
+        let ctx = egui::Context::default();
+
+        // Two passes on purpose. A `Grid` has to measure its columns before it
+        // can place them, so on the first appearance egui discards that pass
+        // and asks for another. Collecting from the first pass would therefore
+        // see nothing at all.
+        let mut text = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, &build);
+            });
+            // epaint insists its texture deltas are consumed; there is no
+            // renderer here, so discard them explicitly rather than panic.
+            output.textures_delta.clear();
+
+            text.clear();
+            for shape in output.shapes {
+                collect_text(&shape.shape, &mut text);
+            }
+        }
+        text.join(" ")
+    }
+
+    fn collect_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn battery_health_is_always_labelled_an_estimate() {
+        let text = rendered(|ui| dashboard(ui, &info()));
+
+        assert!(text.contains("90%"), "health should be 2880/3200: {text}");
+        assert!(
+            text.contains("Estimate, not Apple's official figure"),
+            "the estimate disclaimer is missing: {text}"
+        );
+    }
+
+    #[test]
+    fn a_device_that_reports_no_capacities_says_so_instead_of_guessing() {
+        let mut info = info();
+        info.full_charge_capacity = None;
+        info.cycle_count = None;
+
+        let text = rendered(|ui| dashboard(ui, &info));
+
+        assert!(text.contains("Cannot be estimated"), "{text}");
+        assert!(text.contains("not reported"), "cycle count should say so: {text}");
+    }
+
+    #[test]
+    fn storage_is_shown_as_used_out_of_total() {
+        let text = rendered(|ui| storage_bar(ui, &info()));
+
+        assert!(text.contains("82.8 GB used of 128.0 GB"), "{text}");
+        assert!(text.contains("45.2 GB free"), "{text}");
+    }
+
+    #[test]
+    fn storage_that_was_not_reported_is_not_drawn_as_an_empty_bar() {
+        let mut info = info();
+        info.storage_total = None;
+        info.storage_free = None;
+
+        let text = rendered(|ui| storage_bar(ui, &info));
+
+        assert!(text.contains("Not reported by this iOS version"), "{text}");
+        assert!(!text.contains("used of"), "no bar should be drawn: {text}");
+    }
+
+    #[test]
+    fn identity_rows_show_what_is_missing_rather_than_a_blank() {
+        let mut info = info();
+        info.serial = None;
+        info.ios_version = None;
+
+        let text = rendered(|ui| dashboard(ui, &info));
+
+        assert!(text.contains("not reported"), "{text}");
+        assert!(text.contains("iPhone14,2"), "what IS known is still shown: {text}");
+    }
+
+    #[test]
+    fn the_empty_state_tells_the_person_what_to_do() {
+        let empty = EmptyState {
+            headline: "No iPhone attached",
+            steps: &["Plug the iPhone in.", "Unlock it.", "Tap Trust."],
+            footnote: Some("Check Optimize iPhone Storage."),
+        };
+
+        let text = rendered(|ui| empty.show(ui));
+
+        assert!(text.contains("No iPhone attached"), "{text}");
+        assert!(text.contains("1. Plug the iPhone in."), "steps are numbered: {text}");
+        assert!(text.contains("Check Optimize iPhone Storage."), "{text}");
+    }
+}
