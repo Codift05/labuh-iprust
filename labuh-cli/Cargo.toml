@@ -1,0 +1,21 @@
+[package]
+name = "labuh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Terminal interface to the Labuh import engine."
+
+[[bin]]
+name = "labuh"
+path = "src/main.rs"
+
+[features]
+default = ["heic", "device"]
+heic = ["labuh-core/heic"]
+device = ["labuh-core/device"]
+
+[dependencies]
+labuh-core = { path = "../labuh-core", default-features = false }
+anyhow.workspace = true
+clap.workspace = true
+chrono.workspace = true
