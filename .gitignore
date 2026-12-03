@@ -12,3 +12,6 @@
 
 # The archive and its manifest, if anyone points Labuh at the source tree
 /.labuh/
+
+# Built packages, kept out of the tree
+/dist/
