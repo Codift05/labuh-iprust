@@ -1,0 +1,14 @@
+# Build output
+/target/
+/labuh-spike/target/
+
+# `make vendor` output. Hundreds of megabytes of copied crates, produced on
+# demand for offline package builds; never committed.
+/vendor/
+/.cargo/config.toml
+
+# `make dist` output
+/*.tar.gz
+
+# The archive and its manifest, if anyone points Labuh at the source tree
+/.labuh/
