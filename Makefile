@@ -1,0 +1,75 @@
+# Build and install Labuh.
+#
+# This file exists so the RPM spec and the PKGBUILD do not each carry their own
+# copy of the install layout. One place decides where things go; the packages
+# only decide when.
+
+PREFIX  ?= /usr
+DESTDIR ?=
+CARGO   ?= cargo
+
+# --locked so a package build uses exactly the dependency versions that were
+# tested, rather than whatever is newest on the day someone builds it.
+CARGO_FLAGS ?= --release --locked
+
+BINDIR     = $(DESTDIR)$(PREFIX)/bin
+APPDIR     = $(DESTDIR)$(PREFIX)/share/applications
+ICONDIR    = $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
+DOCDIR     = $(DESTDIR)$(PREFIX)/share/doc/labuh
+
+.PHONY: all build test check install uninstall clean vendor dist
+
+all: build
+
+build:
+	$(CARGO) build $(CARGO_FLAGS) --workspace
+
+test:
+	$(CARGO) test --workspace
+
+check:
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) test --workspace
+	desktop-file-validate packaging/labuh.desktop
+	xmllint --noout packaging/labuh.svg
+
+install:
+	install -Dm0755 target/release/labuh      $(BINDIR)/labuh
+	install -Dm0755 target/release/labuh-gui  $(BINDIR)/labuh-gui
+	install -Dm0644 packaging/labuh.desktop   $(APPDIR)/labuh.desktop
+	install -Dm0644 packaging/labuh.svg       $(ICONDIR)/labuh.svg
+	install -Dm0644 README.md                 $(DOCDIR)/README.md
+	install -Dm0644 DOKUMENTASI.md            $(DOCDIR)/DOKUMENTASI.md
+
+uninstall:
+	rm -f $(BINDIR)/labuh $(BINDIR)/labuh-gui
+	rm -f $(APPDIR)/labuh.desktop
+	rm -f $(ICONDIR)/labuh.svg
+	rm -rf $(DOCDIR)
+
+clean:
+	$(CARGO) clean
+
+# Vendoring the crates means a package can be built with no network, which is
+# what both Fedora's and Arch's build environments expect.
+vendor:
+	$(CARGO) vendor --locked vendor
+	@echo "Now add to .cargo/config.toml:"
+	@echo "  [source.crates-io]"
+	@echo "  replace-with = 'vendored-sources'"
+	@echo "  [source.vendored-sources]"
+	@echo "  directory = 'vendor'"
+
+VERSION := $(shell grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+
+# tar rather than `git archive`, so a source tarball can be made whether or
+# not the tree happens to be a git checkout.
+dist: vendor
+	tar czf labuh-$(VERSION).tar.gz \
+		--transform 's,^,labuh-$(VERSION)/,' \
+		--exclude=target --exclude=vendor --exclude='*.tar.gz' \
+		--exclude=.git --exclude=labuh-spike \
+		Cargo.toml Cargo.lock Makefile LICENSE README.md DOKUMENTASI.md \
+		m0-archive.sh labuh-core labuh-cli labuh-gui packaging
+	tar czf labuh-vendor-$(VERSION).tar.gz vendor
+	@echo "built labuh-$(VERSION).tar.gz and labuh-vendor-$(VERSION).tar.gz"
