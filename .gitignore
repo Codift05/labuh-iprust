@@ -15,3 +15,7 @@
 
 # Built packages, kept out of the tree
 /dist/
+
+# The requirements document is marked internal on every page. Kept out of a
+# public repository on purpose; add it deliberately if that changes.
+/PRD-*.pdf
